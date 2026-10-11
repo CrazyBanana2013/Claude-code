@@ -22,6 +22,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -36,6 +37,8 @@ from app.config import PROJECT_DIR
 pytestmark = pytest.mark.slow
 
 STEP_TIMEOUT = 600  # Sekunden pro Skriptaufruf (Paket-Download bei leerem uv-Cache eingerechnet)
+LOGIN_NAME = "E2E.Nutzer"
+LOGIN_PASSWORD = "Ende-zu-Ende Passwort 42"  # nur für diesen Test
 
 
 def _pwsh() -> str | None:
@@ -73,6 +76,52 @@ def _run(pwsh: str, script: Path, args: list[str], env: dict[str, str], cwd: Pat
 
 def _output(proc: subprocess.CompletedProcess) -> str:
     return proc.stdout + proc.stderr
+
+
+def _run_dialog(pwsh: str, script: Path, args: list[str], env: dict[str, str], cwd: Path,
+                dialog: list[tuple[str, str]]) -> tuple[int, str, int]:
+    """Wie _run, beantwortet aber jede Frage erst, wenn sie in der Ausgabe steht (Frage-Text, Antwort).
+
+    PowerShell liest umgeleitetes stdin sonst auf Vorrat – dann bekäme der Einrichtungsassistent (ein
+    Kindprozess mit demselben stdin) nichts mehr ab. Ergebnis: (Exitcode, Ausgabe, Zahl beantworteter Fragen).
+    """
+    proc = subprocess.Popen([pwsh, "-NoProfile", "-File", str(script), *args], cwd=cwd, env=env,
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    buffer = bytearray()
+    lock = threading.Lock()
+
+    def pump() -> None:
+        while True:
+            data = proc.stdout.read1(65536)
+            if not data:
+                return
+            with lock:
+                buffer.extend(data)
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    deadline = time.monotonic() + STEP_TIMEOUT
+    answered, pos = 0, 0
+    try:
+        while answered < len(dialog) and proc.poll() is None and time.monotonic() < deadline:
+            question, answer = dialog[answered]
+            with lock:
+                found = bytes(buffer).find(question.encode("utf-8"), pos)
+            if found < 0:
+                time.sleep(0.05)
+                continue
+            pos = found + len(question.encode("utf-8"))
+            proc.stdin.write((answer + "\n").encode("utf-8"))
+            proc.stdin.flush()
+            answered += 1
+        proc.stdin.close()
+        proc.wait(timeout=max(1.0, deadline - time.monotonic()))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    reader.join(10)
+    return proc.returncode, bytes(buffer).decode("utf-8", "replace"), answered
 
 
 def _http() -> httpx.Client:
@@ -198,13 +247,18 @@ def test_install_update_uninstall_end_to_end(tmp_path: Path) -> None:
         assert proc.returncode == 1, _output(proc)
         assert "nur Einstellungen ohne Installationsmarker" in _output(proc)
         assert sorted(p.name for p in target.iterdir()) == ["config.yaml"], "nichts kopiert"
-        # ... interaktiv: "Diese Einstellungen übernehmen?" = j, "Konfiguration jetzt anpassen?" = n.
+        # ... interaktiv: "Diese Einstellungen übernehmen?" = j, "Konfiguration jetzt anpassen?" = n, dann im
+        # Assistenten Name und Passwort (zweimal) für die Anmeldung in der Oberfläche.
         first_args = [a for a in install_args if a != "-Yes"]
-        proc = _run(pwsh, package / "scripts" / "install.ps1", first_args, env, tmp_path, answers="j\nn\n")
-        out = _output(proc)
+        dialog = [("Diese Einstellungen fuer JARVIS uebernehmen?", "j"), ("Konfiguration jetzt anpassen?", "n"),
+                  ("Benutzername (Enter", LOGIN_NAME), ("Passwort (wird nicht angezeigt)", LOGIN_PASSWORD),
+                  ("Passwort wiederholen", LOGIN_PASSWORD)]
+        script = package / "scripts" / "install.ps1"
+        code, out, answered = _run_dialog(pwsh, script, first_args, env, tmp_path, dialog)
 
         # c) Installation prüfen.
-        assert proc.returncode == 0, out
+        assert code == 0, out
+        assert answered == len(dialog), out
         assert "[11/11]" in out, out
         manifest = json.loads((target / ".jarvis-install.json").read_text(encoding="utf-8"))
         installed = sorted(manifest["files"])
@@ -223,14 +277,32 @@ def test_install_update_uninstall_end_to_end(tmp_path: Path) -> None:
         token = secrets["api_token"]
         assert isinstance(token, str) and len(token) >= 32
         assert out.count(token) == 1, "neuer Token wird genau einmal angezeigt"
+        assert secrets["login"]["username"] == LOGIN_NAME
+        assert secrets["login"]["password_hash"].startswith("scrypt$131072$8$1$")
+        assert LOGIN_PASSWORD not in out and secrets["login"]["password_hash"] not in out, "nie Passwort oder Hash"
+        assert f"Anmeldung:         Name {LOGIN_NAME} (Passwort wie eingegeben)" in out, out
+        assert ((target / "secrets.yaml").stat().st_mode & 0o777) == 0o600, "nur für den Benutzer lesbar"
         secrets_bytes = (target / "secrets.yaml").read_bytes()
         assert (target / ".venv" / "bin" / "python").exists()
         assert "New-NetFirewallRule" in out and f"Niemals Port {port}" in out
         assert _wait_health(port) == 200, out
+        base = f"http://127.0.0.1:{port}"
         with _http() as client:
-            assert client.get(f"http://127.0.0.1:{port}/api/tools").status_code == 401
-            ok = client.get(f"http://127.0.0.1:{port}/api/tools", headers={"Authorization": f"Bearer {token}"})
+            assert client.get(f"{base}/api/tools").status_code == 401
+            ok = client.get(f"{base}/api/tools", headers={"Authorization": f"Bearer {token}"})
             assert ok.status_code == 200
+            # Anmeldung mit Name (Groß-/Kleinschreibung egal) und Passwort am echten Server.
+            assert client.get(f"{base}/api/auth/info").json() == {"login": True}
+            wrong = client.post(f"{base}/api/login", json={"username": LOGIN_NAME, "password": "falsch-falsch"})
+            assert wrong.status_code == 401, wrong.text
+            login = client.post(f"{base}/api/login",
+                                json={"username": LOGIN_NAME.lower(), "password": LOGIN_PASSWORD})
+            assert login.status_code == 200, login.text
+            assert login.json()["username"] == LOGIN_NAME
+            session = login.json()["token"]
+            assert session != token
+            status = client.get(f"{base}/api/status", headers={"Authorization": f"Bearer {session}"}, timeout=15)
+            assert status.status_code == 200 and status.json()["auth"] == {"kind": "session", "username": LOGIN_NAME}
         pid_info = _read_pid(target)
         first_pid = pid_info["pid"]
         seen_pids.add(first_pid)
@@ -244,10 +316,14 @@ def test_install_update_uninstall_end_to_end(tmp_path: Path) -> None:
         assert proc.returncode == 0, out
         assert "wird aktualisiert" in out and "Laufender JARVIS-Server wurde beendet" in out, out
         assert "Token vorhanden" in out and token not in out
+        assert "mit -Yes keine Rueckfrage" in out and f"Anmeldung:         Name {LOGIN_NAME}" in out, out
         assert (target / "config.yaml").read_bytes() == config_bytes
-        assert (target / "secrets.yaml").read_bytes() == secrets_bytes
+        assert (target / "secrets.yaml").read_bytes() == secrets_bytes, "Login und Token bleiben beim Update"
         assert _wait_gone(first_pid), "alter Server läuft noch"
         assert _wait_health(port) == 200, out
+        with _http() as client:  # Die Sitzung vom Handy übersteht Update und Neustart (state/sessions.json).
+            kept = client.get(f"{base}/api/tools", headers={"Authorization": f"Bearer {session}"})
+            assert kept.status_code == 200, kept.text
         second_pid = _read_pid(target)["pid"]
         seen_pids.add(second_pid)
         assert second_pid != first_pid and _is_our_server(second_pid, target)

@@ -6,8 +6,9 @@ Aufruf (im Ordner jarvis):
 Das ZIP enthält genau einen Ordner JARVIS-Setup-<version>/ mit Install.cmd, Uninstall.cmd,
 README.md, config.example.yaml, pyproject.toml, uv.lock, requirements.txt, requirements-voice.txt
 (pip-Weg für das optionale Extra "voice" = Spracheingabe) sowie app/, web/, launcher/ und scripts/.
-Nie enthalten: tests/, .venv, state/, dist/, config.yaml, config.yaml.bak, secrets.yaml, __pycache__,
-*.pyc, .pytest_cache.
+Nie enthalten: tests/, .venv, state/, dist/, config.yaml, config.yaml.bak, secrets.yaml, sessions.json,
+__pycache__, *.pyc, .pytest_cache. Der Build bricht auch ab, wenn eine Datei nach einem echten API-Token
+(api_token: <32+ Zeichen>) oder einem echten Passwort-Hash (scrypt$<n>$<r>$<p>$<salt>$<hash>) aussieht.
 
 - .ps1/.cmd/.bat bekommen im ZIP CRLF-Zeilenenden und müssen reines ASCII sein
   (Windows PowerShell 5.1 liest UTF-8 ohne BOM als ANSI). Andere Textdateien (.py, .md, .yaml,
@@ -72,11 +73,13 @@ SKIP_FILE_NAMES = frozenset({".ds_store", "thumbs.db"})
 
 # Dürfen nie ins Paket. Taucht so etwas in einem Include-Ordner auf, bricht der Build ab.
 # config.yaml.bak = Sicherung des Einrichtungsassistenten (enthält die Einstellungen des Benutzers).
+# sessions.json = Anmelde-Sitzungen (gehört nach state/, enthält zwar nur sha256-Werte, aber nie ins Paket).
 FORBIDDEN_FILE_NAMES = frozenset({"config.yaml", "config.yaml.bak", "secrets.yaml", ".jarvis-install.json",
-                                  ".jarvis-install.json.tmp"})
+                                  ".jarvis-install.json.tmp", "sessions.json"})
 # Auch Kopien davon (config.yaml.orig, config.yaml.bak2, secrets.yml.txt, .config.yaml.x.tmp ...) und
 # typische Sicherungsdateien – darin stehen oft echte Adressen, Hostnamen oder Token.
-FORBIDDEN_NAME_PREFIXES = ("config.yaml", "secrets.", ".config.yaml.", ".secrets.")
+FORBIDDEN_NAME_PREFIXES = ("config.yaml", "secrets.", ".config.yaml.", ".secrets.", "sessions.json",
+                           ".sessions.json.")
 FORBIDDEN_NAME_SUFFIXES = (".bak", ".orig", ".old", "~")
 FORBIDDEN_DIR_NAMES = frozenset({"state"})
 
@@ -89,6 +92,9 @@ TEXT_SUFFIXES = (".py", ".pyw", ".md", ".yaml", ".yml", ".toml", ".lock", ".txt"
 # api_token: <32+ Zeichen> – sieht nach einem echten Token aus (Platzhalter sind kürzer). Auch als
 # JSON ("api_token": "..."), mit '=' und in anderer Schreibweise (API_TOKEN, apiToken, api-token).
 TOKEN_PATTERN = re.compile(rb"""(?i)["']?api[_-]?token["']?\s*[:=]\s*["']?[A-Za-z0-9_\-+/=.]{32,}""")
+# Passwort-Hash des Logins wie in secrets.yaml (app/login.py: scrypt$n$r$p$salt$hash, Base64url). Platzhalter
+# wie scrypt$<n>$<r>$<p>$<salt>$<hash> passen nicht (Ziffern und lange Base64-Teile nötig).
+PASSWORD_HASH_PATTERN = re.compile(rb"scrypt\$[0-9]+\$[0-9]+\$[0-9]+\$[A-Za-z0-9_-]{16,}\$[A-Za-z0-9_-]{32,}")
 
 # Letzter Zeitpunkt, den ein ZIP-Eintrag speichern kann (2107-12-31 23:59:59 UTC).
 MAX_ZIP_EPOCH = 4354819199
@@ -222,6 +228,10 @@ def prepare_content(rel: str, data: bytes) -> bytes:
     """Prüft den Inhalt; Windows-Skripte bekommen CRLF, andere Textdateien LF (reproduzierbar)."""
     if TOKEN_PATTERN.search(data):
         raise BuildError(f"{rel} enthält anscheinend ein echtes API-Token (api_token: ...). Bitte entfernen.")
+    if PASSWORD_HASH_PATTERN.search(data):
+        raise BuildError(
+            f"{rel} enthält anscheinend einen echten Passwort-Hash (scrypt$...$...). Bitte entfernen."
+        )
     lower = rel.lower()
     if lower.endswith(WINDOWS_SCRIPT_SUFFIXES):
         if any(byte > 0x7F for byte in data):

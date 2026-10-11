@@ -1,15 +1,24 @@
-"""Einrichtungsassistent für JARVIS: config.yaml ausfüllen, API-Token anlegen, Infos für den Installer.
+"""Einrichtungsassistent für JARVIS: config.yaml, API-Token und Login einrichten, Infos für den Installer.
 
 Aufruf im Installationsordner mit dem Python der virtuellen Umgebung:
     python -m app.setup_wizard configure --config PATH [--example PATH] [--non-interactive]
     python -m app.setup_wizard token --secrets PATH
-    python -m app.setup_wizard info --config PATH
+    python -m app.setup_wizard login --secrets PATH [--remove]
+    python -m app.setup_wizard info --config PATH [--secrets PATH]
 
 configure  Exit 0 = gespeichert oder unverändert gelassen, 1 = abgebrochen (Datei unberührt), 2 = Fehler.
 token      Legt secrets.yaml mit einem neuen Token an, falls noch keiner existiert (zeigt ihn einmal an).
+login      Lokale Anmeldung mit Benutzername + Passwort für die Oberfläche (statt den Token abzutippen), siehe
+           app/login.py. Fragt den Namen (Enter = behalten bzw. beim ersten Mal überspringen) und das Passwort
+           zweimal verdeckt (im Terminal per getpass; ohne Terminal je eine Zeile von stdin, für Tests und
+           Automatisierung).
+           --remove entfernt den Login (angemeldete Geräte sind damit abgemeldet). Passwort und Hash werden nie
+           ausgegeben. Exit 0 = gespeichert/unverändert/übersprungen, 1 = ungültige Eingaben oder abgebrochen,
+           2 = secrets.yaml nicht les- oder schreibbar (bleibt unverändert).
 info       Eine Zeile JSON: {"bind", "port", "local_url", "warnings", "desktop_enabled", "desktop_open_url",
            "desktop_apps", "vision_model", "tts_enabled", "speak_replies", "stt_enabled", "stt_model",
-           "stt_model_size"} (vision_model = null, solange TODO).
+           "stt_model_size", "login_username"} (vision_model = null, solange TODO; login_username = null ohne
+           gültigen Login; secrets.yaml Standard: neben config.yaml).
 
 Grundsätze:
 - Geräte (WLED, ESPHome) werden höchstens lesend abgefragt (GET), Ollama nur über GET /api/tags und
@@ -26,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import getpass
 import ipaddress
 import json
 import math
@@ -46,7 +56,8 @@ import yaml
 
 from pydantic import ValidationError
 
-from app.auth import load_or_create_token
+from app import login as loginlib
+from app.auth import SecretsUnreadable, load_or_create_token, read_secrets
 from app.config import (
     DEFAULT_NETWORKS,
     PROJECT_DIR,
@@ -89,14 +100,54 @@ class WizardIO(Protocol):
     def say(self, text: str = "") -> None: ...
 
 
+class SecretIO(WizardIO, Protocol):
+    def secret(self, prompt: str) -> str:
+        """Eingabe, die nicht angezeigt wird (Passwort)."""
+        ...
+
+
+def _is_terminal(stream: Any) -> bool:
+    try:
+        return stream is not None and bool(stream.isatty())
+    except (AttributeError, ValueError, OSError):  # z. B. geschlossen
+        return False
+
+
+def read_secret(prompt: str) -> str:
+    """Liest ein Passwort, ohne es anzuzeigen (die Zeile wird nicht gekürzt, nur der Zeilenumbruch fällt weg).
+
+    Im Terminal (die Konsole von Install.cmd) über getpass: Unter Windows liest es die Tasten direkt von der
+    Konsole, unter Linux/macOS schaltet es das Echo von /dev/tty ab. Ohne Terminal (Tests, Automatisierung mit
+    umgeleitetem stdin) eine Zeile von stdin – die erscheint dort ohnehin nicht, ausgegeben wird nur die Frage.
+    Dateiende → EOFError.
+    """
+    if _is_terminal(sys.stdin):
+        return getpass.getpass(prompt)
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+    line = sys.stdin.readline() if sys.stdin is not None else ""
+    if not line:
+        raise EOFError
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+    if line.endswith("\n"):
+        line = line[:-1]
+    if line.endswith("\r"):
+        line = line[:-1]
+    return line
+
+
 class ConsoleIO:
-    """Konsole: input()/print(). Strg+C bzw. Dateiende lösen KeyboardInterrupt/EOFError aus."""
+    """Konsole: input()/print(), Passwörter verdeckt. Strg+C/Dateiende → KeyboardInterrupt/EOFError."""
 
     def ask(self, prompt: str) -> str:
         return input(prompt)
 
     def say(self, text: str = "") -> None:
         print(text, flush=True)
+
+    def secret(self, prompt: str) -> str:
+        return read_secret(prompt)
 
 
 # --------------------------------------------------------------------------------------------
@@ -1626,19 +1677,26 @@ def _configure_interactive(config_path, example_path, io, http, is_file, is_dir,
 def token(secrets_path: Path) -> int:
     if secrets_path.exists():
         try:
-            data = yaml.safe_load(secrets_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+            data = read_secrets(secrets_path)
+        except SecretsUnreadable as exc:  # kein UTF-8, kein YAML oder keine Schlüssel/Wert-Einträge
+            _err(f"{exc} ({secrets_path})")
+            return EXIT_ERROR
+        except OSError as exc:
             _err(f"{secrets_path} kann nicht gelesen werden ({type(exc).__name__}). Datei bleibt unverändert.")
             return EXIT_ERROR
-        existing = data.get("api_token") if isinstance(data, dict) else None
+        existing = (data or {}).get("api_token")
         if isinstance(existing, str) and len(existing) >= 32:
             print(TOKEN_EXISTS_MESSAGE)
             return EXIT_OK
-        _err(
-            f"{secrets_path} enthält keinen gültigen API-Token und bleibt unverändert.\n"
-            "Für einen neuen Token die Datei löschen und diesen Schritt (oder JARVIS) erneut starten."
-        )
-        return EXIT_ERROR
+        if existing is not None:
+            _err(
+                f"{secrets_path} enthält keinen gültigen API-Token und bleibt unverändert.\n"
+                "Für einen neuen Token den Eintrag api_token löschen und diesen Schritt (oder JARVIS) "
+                "erneut starten."
+            )
+            return EXIT_ERROR
+        # Noch kein api_token, aber andere Einträge (z. B. ein vorher eingerichteter Login): Token ergänzen,
+        # alles andere bleibt (wie beim Serverstart, app/auth.py load_or_create_token).
     created: list[str] = []
     value = load_or_create_token(secrets_path, announce=created.append)
     if not created:
@@ -1648,9 +1706,159 @@ def token(secrets_path: Path) -> int:
     print("=== Neuer API-Token für JARVIS (wird nur jetzt angezeigt) ===")
     print(f"  {value}")
     print(f"Gespeichert in: {secrets_path}")
-    print("Diesen Token beim ersten Öffnen der JARVIS-Oberfläche eingeben (PC und Handy).")
+    print("Diesen Token beim ersten Öffnen der JARVIS-Oberfläche eingeben (PC und Handy) – oder bequemer mit")
+    print("Benutzername und Passwort anmelden (Unterbefehl 'login'; Install.cmd fragt gleich danach).")
     print("Vergessen? Er steht in secrets.yaml. Niemals weitergeben.")
     print("")
+    return EXIT_OK
+
+
+# --------------------------------------------------------------------------------------------
+# Login (Benutzername + Passwort) – Speicherung und Prüfung in app/login.py
+# --------------------------------------------------------------------------------------------
+
+LOGIN_TRIES = 3
+LOGIN_COMMAND = ".venv\\Scripts\\python.exe -m app.setup_wizard login --secrets secrets.yaml"
+PROMPT_NAME_NEW = "Benutzername (Enter = überspringen): "
+PROMPT_PASSWORD_NEW = "Passwort (wird nicht angezeigt): "
+PROMPT_PASSWORD_KEEP = "Neues Passwort (Enter = bisheriges behalten): "
+PROMPT_PASSWORD_REPEAT = "Passwort wiederholen: "
+
+
+def _secrets_problem(path: Path, exc: OSError) -> str:
+    if isinstance(exc, SecretsUnreadable):
+        return str(exc)
+    detail = exc.strerror or str(exc) or type(exc).__name__
+    return f"{path.name} kann nicht gelesen oder geschrieben werden ({detail}) und bleibt unverändert: {path}"
+
+
+def login(secrets_path: Path, *, remove: bool = False, io: SecretIO | None = None) -> int:
+    """Login in secrets.yaml einrichten, ändern (`remove=False`) oder entfernen. Exitcodes siehe Modulkopf."""
+    io = io or ConsoleIO()
+    try:
+        data = read_secrets(secrets_path)
+    except OSError as exc:  # auch SecretsUnreadable (kein YAML/kein Mapping/kein UTF-8)
+        _err(_secrets_problem(secrets_path, exc))
+        return EXIT_ERROR
+    present = bool(data) and data.get("login") is not None
+    current = loginlib.read_login(secrets_path) if present else None
+    try:
+        if remove:
+            return _login_remove(secrets_path, present, io)
+        return _login_setup(secrets_path, current, present and current is None, io)
+    except (KeyboardInterrupt, EOFError):
+        try:
+            io.say("")
+            io.say(f"Abgebrochen – {secrets_path.name} wurde nicht verändert.")
+        except (KeyboardInterrupt, EOFError):
+            pass
+        return EXIT_ABORTED
+
+
+def _login_remove(secrets_path: Path, present: bool, io: SecretIO) -> int:
+    if not present:
+        io.say("Kein Login eingerichtet – nichts zu entfernen. Anmeldung in der Oberfläche mit dem API-Token.")
+        return EXIT_OK
+    try:
+        loginlib.remove_login(secrets_path)
+    except OSError as exc:
+        _err(_secrets_problem(secrets_path, exc))
+        return EXIT_ERROR
+    io.say(f"Login entfernt ({secrets_path}).")
+    io.say("Anmeldung in der Oberfläche jetzt nur noch mit dem API-Token; angemeldete Geräte sind abgemeldet.")
+    return EXIT_OK
+
+
+def _login_setup(secrets_path: Path, current: dict[str, str] | None, broken: bool, io: SecretIO) -> int:
+    io.say("")
+    io.say("--- Anmeldung mit Benutzername und Passwort ---")
+    io.say("Statt den langen API-Token abzutippen, meldest du dich in der JARVIS-Oberfläche (PC und Handy)")
+    io.say("mit Benutzername und Passwort an. Beides bleibt auf diesem PC (secrets.yaml enthält nur einen")
+    io.say("scrypt-Hash des Passworts), es gibt kein Online-Konto. Der API-Token funktioniert weiterhin")
+    io.say("(Reserve, Skripte).")
+    if broken:
+        io.say(f"Hinweis: Der Eintrag 'login' in {secrets_path.name} ist ungültig und gilt nicht – bitte neu "
+               "einrichten.")
+    io.say(f"Benutzername: 1 bis {loginlib.USERNAME_MAX} Zeichen aus A-Z, a-z, 0-9, Punkt, Unterstrich,")
+    io.say("Bindestrich (beim Anmelden ist Groß-/Kleinschreibung egal).")
+    if current is not None:
+        io.say(f"Eingerichtet ist der Benutzername '{current['username']}' – Enter behält ihn.")
+        name_prompt = f"Benutzername [{current['username']}]: "
+    else:
+        io.say("Noch kein Login eingerichtet – Enter überspringt (dann Anmeldung nur mit dem API-Token).")
+        name_prompt = PROMPT_NAME_NEW
+
+    name: str | None = None
+    for _ in range(LOGIN_TRIES):
+        raw = io.ask(name_prompt).strip()
+        if not raw:
+            if current is None:
+                io.say("  Übersprungen – kein Login eingerichtet, Anmeldung weiter nur mit dem API-Token.")
+                io.say(f"  Später einrichten: Install.cmd erneut starten oder im JARVIS-Ordner {LOGIN_COMMAND}")
+                return EXIT_OK
+            name = current["username"]
+            break
+        try:
+            name = loginlib.validate_username(raw)
+            break
+        except ValueError as exc:
+            io.say(f"  {exc}")
+    if name is None:
+        io.say(f"  Zu viele ungültige Eingaben – {secrets_path.name} bleibt unverändert.")
+        return EXIT_ABORTED
+
+    io.say(f"Passwort: {loginlib.PASSWORD_MIN} bis {loginlib.PASSWORD_MAX} Zeichen, alle Zeichen erlaubt (auch "
+           "Leerzeichen). Die Eingabe bleibt unsichtbar.")
+    password: str | None = None
+    keep = False
+    for _ in range(LOGIN_TRIES):
+        first = io.secret(PROMPT_PASSWORD_KEEP if current is not None else PROMPT_PASSWORD_NEW)
+        if not first and current is not None:
+            keep = True
+            break
+        try:
+            loginlib.validate_password(first)
+        except ValueError as exc:
+            io.say(f"  {exc}")
+            continue
+        if io.secret(PROMPT_PASSWORD_REPEAT) != first:
+            io.say("  Die beiden Eingaben sind verschieden – bitte noch einmal.")
+            continue
+        password = first
+        break
+    if not keep and password is None:
+        io.say(f"  Zu viele ungültige Eingaben – {secrets_path.name} bleibt unverändert.")
+        return EXIT_ABORTED
+
+    if keep and current is not None:
+        if name == current["username"]:
+            io.say(f"  Keine Änderung – {secrets_path.name} bleibt unverändert (Benutzername '{name}').")
+            return EXIT_OK
+        password_hash = current["password_hash"]
+    else:
+        io.say("  Passwort-Hash wird berechnet (scrypt, etwa eine Sekunde) ...")
+        try:
+            password_hash = loginlib.hash_password(password)
+        except (ValueError, MemoryError) as exc:  # z. B. zu wenig freier Arbeitsspeicher (128 MiB)
+            _err(f"Der Passwort-Hash konnte nicht berechnet werden ({type(exc).__name__}). "
+                 f"{secrets_path.name} bleibt unverändert.")
+            return EXIT_ERROR
+    try:
+        loginlib.write_login(secrets_path, name, password_hash)
+    except OSError as exc:
+        _err(_secrets_problem(secrets_path, exc))
+        return EXIT_ERROR
+    except ValueError as exc:
+        _err(f"{exc} {secrets_path.name} bleibt unverändert.")
+        return EXIT_ABORTED
+
+    which = "dem bisherigen" if keep else "dem eben eingegebenen"
+    io.say(f"Gespeichert: Anmeldung als '{name}' mit {which} Passwort ({secrets_path}).")
+    new = {"username": name, "password_hash": password_hash}
+    if current is not None and loginlib.login_fingerprint(current) != loginlib.login_fingerprint(new):
+        io.say("Bereits angemeldete Geräte müssen sich neu anmelden.")
+    io.say("Gilt sofort, auch bei laufendem JARVIS. Passwort vergessen? Diesen Schritt erneut ausführen")
+    io.say("(Install.cmd) und ein neues setzen – oder in der Oberfläche mit dem API-Token anmelden.")
     return EXIT_OK
 
 
@@ -1666,12 +1874,14 @@ def local_url(bind: str, port: int) -> str:
     return f"http://{host}:{port}/"
 
 
-def info(config_path: Path) -> int:
+def info(config_path: Path, secrets_path: Path | None = None) -> int:
     try:
         cfg = parse_config(load_existing(config_path), config_path.name)
     except ConfigError as exc:
         _err(str(exc))
         return EXIT_ERROR
+    # Ohne gültigen Login (oder bei unlesbarer secrets.yaml) null – die Anmeldung geht dann nur mit dem Token.
+    current = loginlib.read_login(secrets_path or config_path.parent / "secrets.yaml")
     payload = {
         "bind": cfg.server.bind,
         "port": cfg.server.port,
@@ -1687,6 +1897,7 @@ def info(config_path: Path) -> int:
         "stt_enabled": cfg.voice.stt.enabled,
         "stt_model": cfg.voice.stt.model,
         "stt_model_size": APPROX_SIZES.get(cfg.voice.stt.model),  # z. B. "ca. 500 MB", null = unbekannt
+        "login_username": current["username"] if current else None,  # nie Passwort oder Hash
     }
     print(json.dumps(payload))  # ensure_ascii: reine ASCII-Zeile, egal welche Konsolen-Codepage
     return EXIT_OK
@@ -1694,9 +1905,9 @@ def info(config_path: Path) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="python -m app.setup_wizard", description="JARVIS-Einrichtung (config.yaml, Token, Infos)."
+        prog="python -m app.setup_wizard", description="JARVIS-Einrichtung (config.yaml, Token, Login, Infos)."
     )
-    sub = parser.add_subparsers(dest="command", required=True, metavar="{configure,token,info}")
+    sub = parser.add_subparsers(dest="command", required=True, metavar="{configure,token,login,info}")
     p = sub.add_parser("configure", help="config.yaml interaktiv ausfüllen oder prüfen")
     p.add_argument("--config", required=True, type=Path, help="Pfad zur config.yaml")
     p.add_argument("--example", type=Path, help="Pfad zur config.example.yaml (Standardwerte)")
@@ -1704,8 +1915,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="nie fragen: fehlt die Datei, Standardwerte schreiben, sonst nur prüfen")
     p = sub.add_parser("token", help="API-Token in secrets.yaml sicherstellen")
     p.add_argument("--secrets", required=True, type=Path, help="Pfad zur secrets.yaml")
+    p = sub.add_parser("login", help="Anmeldung mit Benutzername + Passwort einrichten, ändern oder entfernen")
+    p.add_argument("--secrets", required=True, type=Path, help="Pfad zur secrets.yaml")
+    p.add_argument("--remove", action="store_true", help="Login entfernen (dann nur noch der API-Token)")
     p = sub.add_parser("info", help="bind/port/local_url/warnings/... als eine JSON-Zeile ausgeben")
     p.add_argument("--config", required=True, type=Path, help="Pfad zur config.yaml")
+    p.add_argument("--secrets", type=Path, help="Pfad zur secrets.yaml (Standard: neben config.yaml)")
     return parser
 
 
@@ -1718,7 +1933,9 @@ def main(argv: list[str] | None = None, **configure_kwargs: Any) -> int:
             )
         if args.command == "token":
             return token(args.secrets)
-        return info(args.config)
+        if args.command == "login":
+            return login(args.secrets, remove=args.remove)
+        return info(args.config, args.secrets)
     except (KeyboardInterrupt, EOFError):
         _err("Abgebrochen.")
         return EXIT_ABORTED

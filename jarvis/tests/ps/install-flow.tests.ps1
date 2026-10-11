@@ -23,6 +23,82 @@ function Invoke-Install {
     return (Invoke-PwshScript -Script (Join-JarvisRelPath $Source $install) -Arguments (@('-AllowNonWindows', '-Yes') + $Arguments) -Environment $envVars)
 }
 
+function Invoke-PwshDialog {
+    # Wie Invoke-PwshScript, beantwortet die Fragen aber erst, wenn sie in der Ausgabe stehen. $Dialog: Paare aus
+    # Fragetext und Antwort, der Reihe nach. Nur so bekommt auch der Einrichtungsassistent (Kindprozess mit
+    # demselben stdin) seine Antworten - PowerShell liest umgeleitetes stdin sonst auf Vorrat in einen Puffer.
+    param([string]$Script, [string[]]$Arguments = @(), [hashtable]$Environment, [object[]]$Dialog = @(), [int]$TimeoutSec = 600)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Get-PwshPath
+    $psi.Arguments = ConvertTo-JarvisArgString (@('-NoProfile', '-File', $Script) + $Arguments)
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $true
+    foreach ($name in @('JARVIS_CONFIG', 'JARVIS_SECRETS', 'JARVIS_STATE', 'JARVIS_NOPAUSE')) {
+        if ($psi.EnvironmentVariables.ContainsKey($name)) { $psi.EnvironmentVariables.Remove($name) }
+    }
+    if ($Environment) { foreach ($k in $Environment.Keys) { $psi.EnvironmentVariables[[string]$k] = [string]$Environment[$k] } }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $stream = $proc.StandardOutput.BaseStream
+    $decoder = [System.Text.Encoding]::UTF8.GetDecoder()
+    $bytes = New-Object byte[] 65536
+    $chars = New-Object char[] 65536
+    $out = New-Object System.Text.StringBuilder
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSec)
+    $step = 0
+    $pos = 0
+    $closed = $false
+    $read = $stream.ReadAsync($bytes, 0, $bytes.Length)
+    while ($true) {
+        if ([DateTime]::UtcNow -gt $deadline) {
+            try { $proc.Kill() } catch { }
+            throw ('Zeitueberschreitung: {0}' -f $Script)
+        }
+        if (-not $read.Wait(100)) { continue }
+        $n = $read.Result
+        if ($n -le 0) { break }
+        $count = $decoder.GetChars($bytes, 0, $n, $chars, 0)
+        [void]$out.Append($chars, 0, $count)
+        $text = $out.ToString()
+        while ($step -lt $Dialog.Count) {
+            $idx = $text.IndexOf([string]$Dialog[$step], $pos, [System.StringComparison]::Ordinal)
+            if ($idx -lt 0) { break }
+            $pos = $idx + ([string]$Dialog[$step]).Length
+            $proc.StandardInput.Write([string]$Dialog[$step + 1] + "`n")
+            $proc.StandardInput.Flush()
+            $step += 2
+        }
+        if ($step -ge $Dialog.Count -and -not $closed) {
+            $proc.StandardInput.Close()
+            $closed = $true
+        }
+        $read = $stream.ReadAsync($bytes, 0, $bytes.Length)
+    }
+    if (-not $closed) { try { $proc.StandardInput.Close() } catch { } }
+    $proc.WaitForExit()
+    return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = ($out.ToString() + $errTask.Result); DialogDone = ($step -ge $Dialog.Count) }
+}
+
+function Read-SecretsYaml {
+    # secrets.yaml als Objekt (gelesen mit PyYAML aus der venv der Installation).
+    param([string]$Target)
+    $code = 'import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding="utf-8"))))'
+    $r = Invoke-JarvisCapture -FilePath (Get-JarvisVenvPython -Target $Target) -ArgumentList @('-c', $code, (Join-Path $Target 'secrets.yaml'))
+    if ($r.ExitCode -ne 0) { throw ('secrets.yaml nicht lesbar: ' + $r.ErrorText) }
+    return (($r.Output -join "`n") | ConvertFrom-Json)
+}
+
+function Test-LoginPassword {
+    # Passt $Password zum Login in secrets.yaml? (app/login.py der Installation; Testpasswort, kein echtes)
+    param([string]$Target, [string]$Password)
+    $code = 'import sys; from pathlib import Path; from app.login import read_login, verify_password; ' +
+        'l = read_login(Path(sys.argv[1])); print(bool(l) and verify_password(sys.argv[2], l["password_hash"]))'
+    $r = Invoke-JarvisCapture -FilePath (Get-JarvisVenvPython -Target $Target) -ArgumentList @('-c', $code, (Join-Path $Target 'secrets.yaml'), $Password) -WorkingDirectory $Target
+    return (($r.Output -join '') -eq 'True')
+}
+
 # Quelle wie im ZIP, plus Koeder, die nie im Ziel landen duerfen.
 $src = New-TestDir 'quelle'
 [void](Copy-JarvisProgramFiles -Source $script:JarvisRoot -Target $src -Files @(Get-JarvisProgramFiles -Source $script:JarvisRoot))
@@ -53,6 +129,12 @@ try {
         }
         Assert-True ((Get-TestFile $t 'config.yaml') -notmatch 'KOEDER') 'config.yaml stammt vom Assistenten, nicht aus der Quelle'
         Assert-True ((Get-TestFile $t 'secrets.yaml') -match 'api_token') 'Token angelegt'
+        Assert-False ((Get-TestFile $t 'secrets.yaml') -match 'login') 'kein Login ohne Rueckfrage'
+        Assert-True ($r.Output -match '\[6/11\] API-Token und Anmeldung') 'Schritt 6'
+        Assert-True ($r.Output -match 'mit -Yes keine Rueckfrage') 'Anmeldung mit -Yes nicht gefragt'
+        Assert-False ($r.Output -match 'Benutzername \(Enter') 'Assistent fuer die Anmeldung nicht gestartet'
+        Assert-True ($r.Output -match 'Anmeldung:\s+aus \(nur API-Token\)') ('Zusammenfassung Anmeldung: ' + $r.Output)
+        Assert-True ($r.Output -match 'API-Token:\s+neu erzeugt') 'Zusammenfassung nennt den Token'
         Assert-True ($r.Output -match '\[11/11\]') 'alle 11 Schritte'
         Assert-True ($r.Output -match '\[7/11\] Spracheingabe \(optional\)') 'Schritt Spracheingabe'
         Assert-True ($r.Output -match 'Spracheingabe ist aus') 'Spracheingabe aus (Vorgabe) - nichts geladen'
@@ -82,6 +164,10 @@ try {
         Assert-True ($r.Output -match 'Konfiguration jetzt anpassen\? \(j/N\)') 'Rueckfrage gestellt'
         Assert-True ($r.Output -match 'config.yaml ist gueltig') 'nur geprueft'
         Assert-Equal $cfgBefore (Get-TestFile $t 'config.yaml') 'config.yaml unveraendert'
+        # Die Antwort "n" hat PowerShell gelesen; der Anmelde-Assistent bekommt Dateiende = abgebrochen.
+        Assert-True ($r.Output -match 'Benutzername \(Enter') 'Anmeldung gefragt'
+        Assert-True ($r.Output -match 'Anmeldung nicht geaendert') ('Dateiende -> nichts geaendert: ' + $r.Output)
+        Assert-True ($r.Output -match 'Anmeldung:\s+aus \(nur API-Token\)') 'Zusammenfassung'
     }
 
     Invoke-Test 'Update interaktiv: Assistent abgebrochen (Exit 1) -> alte config.yaml bleibt' {
@@ -94,6 +180,54 @@ try {
         Assert-True ($r.Output -match 'bisherige config.yaml bleibt unveraendert') 'Abbruch als "behalten" gewertet'
         Assert-Equal $cfgBefore (Get-TestFile $t 'config.yaml') 'config.yaml unveraendert'
         Assert-True ($r.Output -match '\[11/11\]') 'Installation bis zum Ende'
+    }
+
+    $loginPw = 'Test-Passwort-42 mit Leerzeichen'
+    Invoke-Test 'Update interaktiv: Anmeldung mit Name und Passwort einrichten (Antworten ueber stdin)' {
+        $before = Read-SecretsYaml $t
+        Assert-True ($null -eq $before.login) 'vorher kein Login'
+        $r = Invoke-PwshDialog -Script (Join-JarvisRelPath $src $install) -Arguments @('-AllowNonWindows', '-Target', $t, '-NoStart') `
+            -Environment $envVars -Dialog @('Konfiguration jetzt anpassen?', 'n', 'Benutzername (Enter', 'Test.Nutzer',
+                'Passwort (wird nicht angezeigt)', $loginPw, 'Passwort wiederholen', 'vertippt-123',
+                'Passwort (wird nicht angezeigt)', $loginPw, 'Passwort wiederholen', $loginPw)
+        if ($r.ExitCode -ne 0 -or -not $r.DialogDone) { Write-TestOutput 'install.ps1 (Anmeldung einrichten)' $r.Output }
+        Assert-Equal 0 $r.ExitCode 'Exitcode'
+        Assert-True $r.DialogDone 'alle Fragen gestellt'
+        Assert-True ($r.Output -match 'verschieden') 'falsche Wiederholung -> erneut gefragt'
+        $after = Read-SecretsYaml $t
+        Assert-Equal $before.api_token $after.api_token 'api_token bleibt'
+        Assert-Equal 'Test.Nutzer' $after.login.username 'Benutzername'
+        Assert-True (([string]$after.login.password_hash).StartsWith('scrypt$131072$8$1$')) 'scrypt-Hash mit N=2^17, r=8, p=1'
+        Assert-True (Test-LoginPassword $t $loginPw) 'Passwort passt zum Hash'
+        Assert-False (Test-LoginPassword $t 'vertippt-123') 'anderes Passwort passt nicht'
+        Assert-False ($r.Output.Contains($loginPw)) 'Passwort nie in der Ausgabe'
+        Assert-False ($r.Output.Contains('vertippt-123')) 'auch die falsche Wiederholung nicht'
+        Assert-False ($r.Output.Contains([string]$after.login.password_hash)) 'Hash nie in der Ausgabe'
+        Assert-True ((Get-TestFile $t 'secrets.yaml').StartsWith('# Von JARVIS erzeugt.')) 'Kopfzeile bleibt'
+        Assert-True ($r.Output -match 'Anmeldung:\s+Name Test\.Nutzer \(Passwort wie eingegeben\)') ('Zusammenfassung: ' + $r.Output)
+        Assert-True ($r.Output -match 'API-Token:\s+unveraendert, steht in') 'Zusammenfassung nennt weiter den Token'
+    }
+
+    Invoke-Test 'Update interaktiv mit Login: Enter behaelt Name und Passwort' {
+        $before = Get-TestFile $t 'secrets.yaml'
+        $r = Invoke-PwshDialog -Script (Join-JarvisRelPath $src $install) -Arguments @('-AllowNonWindows', '-Target', $t, '-NoStart') `
+            -Environment $envVars -Dialog @('Konfiguration jetzt anpassen?', 'n', 'Benutzername [Test.Nutzer]', '',
+                'Neues Passwort (Enter = bisheriges behalten)', '')
+        if ($r.ExitCode -ne 0 -or -not $r.DialogDone) { Write-TestOutput 'install.ps1 (Login behalten)' $r.Output }
+        Assert-Equal 0 $r.ExitCode 'Exitcode'
+        Assert-True $r.DialogDone 'alle Fragen gestellt'
+        Assert-False ($r.Output -match 'Passwort wiederholen') 'beim Behalten keine Wiederholung'
+        Assert-Equal $before (Get-TestFile $t 'secrets.yaml') 'secrets.yaml unveraendert'
+        Assert-True ($r.Output -match 'Anmeldung:\s+Name Test\.Nutzer \(Passwort wie eingegeben\)') ('Zusammenfassung: ' + $r.Output)
+    }
+
+    Invoke-Test 'Update mit -Yes behaelt den Login' {
+        $before = Get-TestFile $t 'secrets.yaml'
+        $r = Invoke-Install $src @('-Target', $t, '-NoStart')
+        Assert-Equal 0 $r.ExitCode ('Exitcode: ' + $r.Output)
+        Assert-Equal $before (Get-TestFile $t 'secrets.yaml') 'secrets.yaml unveraendert'
+        Assert-True ($r.Output -match 'Anmeldung:\s+Name Test\.Nutzer') ('Zusammenfassung: ' + $r.Output)
+        Assert-True (Test-LoginPassword $t $loginPw) 'Passwort gilt weiter'
     }
 
     Invoke-Test 'Beschaedigter Installationsmarker blockiert kein Update' {

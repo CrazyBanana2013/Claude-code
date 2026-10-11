@@ -171,6 +171,11 @@ def test_entry_attributes_are_fixed(src: Path, tmp_path: Path) -> None:
     "web/notes.old",
     "app/tools/led.py~",
     "scripts/.jarvis-install.json.tmp",
+    # Anmelde-Sitzungen (state/sessions.json) und Reste davon, auch außerhalb von state/:
+    "app/sessions.json",
+    "web/sessions.json.bak",
+    "launcher/.sessions.json.ab12.tmp",
+    "scripts/.secrets.yaml.x1y2.tmp",
 ])
 def test_forbidden_file_refused(src: Path, tmp_path: Path, rel: str, capsys: pytest.CaptureFixture[str]) -> None:
     write_tree(src, {rel: b"geheim\n"})
@@ -207,6 +212,34 @@ def test_token_in_other_notations_refused(src: Path, tmp_path: Path, content: by
     assert run_build(src, out) == 2
     assert "launcher/settings.json" in capsys.readouterr().err
     assert not zip_path(out).exists()
+
+
+# Form wie app/login.hash_password (scrypt$n$r$p$salt$hash, Base64url ohne "=") – kein echtes Passwort dahinter.
+HASH_EXAMPLE = (b"scrypt$131072$8$1$" + b"q3Jw8x-ZbN_1aV4mT0kLpg"
+                + b"$" + b"Zm9vYmFyYmF6cXV4cXV1eGNvcmdlZ3JhdWx0Z2FyYmxl")
+
+
+@pytest.mark.parametrize("content", [
+    b"login:\n  username: max\n  password_hash: " + HASH_EXAMPLE + b"\n",   # Kopie aus secrets.yaml
+    b'{"password_hash": "' + HASH_EXAMPLE + b'"}\n',                         # JSON
+    b"STORED = '" + HASH_EXAMPLE.replace(b"131072", b"256") + b"'\n",          # Testwert mit kleinem N
+])
+def test_password_hash_in_file_refused(src: Path, tmp_path: Path, content: bytes,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
+    write_tree(src, {"app/leak.py": content})
+    out = tmp_path / "out"
+    assert run_build(src, out) == 2
+    err = capsys.readouterr().err
+    assert "app/leak.py" in err and "Passwort-Hash" in err
+    assert HASH_EXAMPLE.decode() not in err, "Meldung zeigt den Hash nicht"
+    assert not zip_path(out).exists()
+
+
+def test_password_hash_placeholders_allowed(src: Path, tmp_path: Path) -> None:
+    write_tree(src, {"app/doc.py": b"# scrypt$<n>$<r>$<p>$<salt>$<hash>\n"
+                                   b'f"scrypt${n}${r}${p}${salt}${digest}"\n'
+                                   b"# z. B. scrypt$131072$8$1$...$...\n"})
+    assert run_build(src, tmp_path / "out") == 0
 
 
 def test_short_token_placeholder_allowed(src: Path, tmp_path: Path) -> None:

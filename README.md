@@ -5,7 +5,8 @@
 Das Projekt liegt im Ordner [`jarvis/`](jarvis/): Web-Oberfläche fürs Handy (LED-Strip, Zimmersensoren,
 Skripte, PC), lokales Ollama-Sprachmodell, feste PC-Aktionen (Lautstärke, Medientasten, PC sperren, Webseiten,
 Programme aus einer festen Liste – keine freie Maus-/Tastatursteuerung), „Bildschirm beschreiben“ mit einem
-lokalen Vision-Modell und eine Stimme (Windows-Sprachausgabe, Spracheingabe lokal mit Whisper). Alles läuft auf
+lokalen Vision-Modell und eine Stimme (Windows-Sprachausgabe, Spracheingabe lokal mit Whisper). Anmelden am Handy
+mit Benutzername und Passwort (lokal eingerichtet, kein Online-Konto) oder mit dem API-Token. Alles läuft auf
 dem eigenen PC, ohne Cloud-Dienst.
 
 Installation ohne Adminrechte: Repository als ZIP herunterladen (*Code* → *Download ZIP*), entpacken (z. B. nach

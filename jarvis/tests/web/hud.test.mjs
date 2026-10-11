@@ -3,8 +3,12 @@
 //   JARVIS_URL, JARVIS_TOKEN, FAKE_URL (+ PLAYWRIGHT_MODULE = Pfad zum playwright-Paket).
 // Fake-Steuerung (nur Test): GET/POST FAKE/_test/state, POST /_test/sensors, /_test/fail {"wled": "drop"|503|null}, /_test/reset.
 // Sicherheitsnetz: /api/confirm/* wird im Browser immer abgefangen (auf Windows würde der PC sonst wirklich herunterfahren).
+// Anmeldung mit Name + Passwort: der Testserver hat keine eingerichtet (login:false) – mockLogin() bildet einen Server mit
+// Login nach (/api/auth/info, /api/login, /api/logout gemockt; Anfragen mit dem Sitzungs-Token gehen mit dem echten Token
+// an den Server weiter).
 // Optional: HUD_SHOTS=<ordner> legt Screenshots ab, HUD_ONLY=<text>[|<text>…] führt nur passende Tests aus.
 import { createRequire } from "module";
+import fs from "fs";
 import path from "path";
 import assert from "assert/strict";
 
@@ -36,6 +40,28 @@ const LINUX_REFUSAL = {
   desktop_app_close: "Programme schließen ist nur auf dem Windows-PC verfügbar.", desktop_focus: "Fenster nach vorne holen ist nur auf dem Windows-PC verfügbar.",
   desktop_open_url: "Webseiten öffnen ist nur auf dem Windows-PC verfügbar.", screen_describe: NO_VISION,
 };
+
+// Anmeldung (gemockt): Sitzungs-Token wie secrets.token_urlsafe(32), Passwort mit Leerzeichen vorn/hinten (nie trimmen)
+const SESSION = "sitzung_" + "Zq9-".repeat(9);
+const USER = "Tony", PASS = " Arc Reaktor 3000! ";
+// Texte des echten Servers (app/main.py, app/auth.py) – test_ui_browser.py reicht sie herein, damit die Mocks nicht
+// von den echten Antworten abweichen können.
+const SERVER_TEXT = JSON.parse(process.env.LOGIN_TEXTS || "null");
+if (!SERVER_TEXT) {
+  console.log("LOGIN_TEXTS fehlt – den Test über tests/test_ui_browser.py starten.");
+  process.exit(2);
+}
+const WRONG = SERVER_TEXT.failed, NO_LOGIN = SERVER_TEXT.not_set_up, BUSY = SERVER_TEXT.busy;
+const INVALID = SERVER_TEXT.invalid, SESSION_ENDED = SERVER_TEXT.session_ended;
+// Kennt der Testserver die Anmeldung schon (GET /api/auth/info)? Sonst sind seine 404 auf die neuen Routen kein Fehler.
+const SERVER_LOGIN = await fetch(BASE + "/api/auth/info").then((r) => r.status === 200, () => false);
+if (!SERVER_LOGIN) console.log("Hinweis: Testserver ohne /api/auth/info – Anmeldung nur gemockt geprüft.");
+const LOGIN_ROUTE_404 = /^404 \/api\/(auth\/info|login|logout)$/;
+// Ende-zu-Ende gegen den echten Server: test_ui_browser.py legt eine secrets.yaml-Variante mit Login an (nur wenn der
+// Server die Anmeldung kennt); der Test tauscht sie kurz ein und stellt das Original danach wieder her.
+const E2E = process.env.SECRETS_WITH_LOGIN && process.env.JARVIS_SECRETS_FILE
+  ? { file: process.env.JARVIS_SECRETS_FILE, variant: process.env.SECRETS_WITH_LOGIN, user: process.env.E2E_USER, pass: process.env.E2E_PASS }
+  : null;
 
 const browser = await chromium.launch(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {});
 let failures = 0;
@@ -106,7 +132,8 @@ async function open({ token = TOKEN, viewport = PHONE, reducedMotion = "no-prefe
   const page = await context.newPage();
   current.pages.push(page);
   // allow: erlaubte HTTP-Fehlerantworten; netFail: Test simuliert Verbindungsabbrüche (Chromium meldet sie in der Konsole)
-  const rec = { api: [], httpErrors: [], allow: new Set(), netFail: false };
+  // console = jede Konsolenzeile (für die Prüfung, dass das Passwort nirgends auftaucht)
+  const rec = { api: [], httpErrors: [], allow: new Set(), netFail: false, console: [] };
   current.recs.push(rec);
   page.on("request", (r) => {
     const u = new URL(r.url());
@@ -118,6 +145,7 @@ async function open({ token = TOKEN, viewport = PHONE, reducedMotion = "no-prefe
   page.on("response", (r) => { if (r.status() >= 400) rec.httpErrors.push(r.status() + " " + new URL(r.url()).pathname); });
   page.on("pageerror", (e) => jsErrors.push(current.name + ": " + (e.stack || e)));
   page.on("console", (m) => {
+    rec.console.push(m.type() + ": " + m.text());
     if (m.type() !== "error") return;
     // Chromium schreibt zu jeder HTTP-Fehlerantwort eine Konsolenzeile; welche Fehler erlaubt sind, prüft rec.allow.
     if (/^Failed to load resource: the server responded with a status of \d+/.test(m.text())) return;
@@ -190,6 +218,75 @@ const rafCounter = () => {
   window.requestAnimationFrame = (cb) => { window.__raf++; return orig(cb); };
 };
 
+// Server mit eingerichteter Anmeldung (Vertrag: GET /api/auth/info, POST /api/login, POST /api/logout) nachbilden.
+// st.login = am PC eingerichtet, st.valid = Sitzung gültig (false = z. B. Passwort am PC geändert), st.next = erzwungene
+// Antworten für die nächsten /api/login, st.logoutFail = /api/logout bricht ab. Mit dem Sitzungs-Token gehen alle
+// anderen Anfragen mit dem echten Token an den Testserver; /api/status bekommt dabei das auth-Feld des Vertrags.
+async function mockLogin(page, { login = true } = {}) {
+  const st = { login, valid: true, info: 0, logins: [], logouts: [], next: [], logoutFail: false };
+  await page.route((u) => u.pathname.startsWith("/api/"), async (route) => {
+    const req = route.request(), u = new URL(req.url()), auth = req.headers()["authorization"] || "";
+    if (u.pathname === "/api/auth/info") { st.info++; return route.fulfill(json(200, { login: st.login })); }
+    if (u.pathname === "/api/login") {
+      let body = null;
+      try { body = JSON.parse(req.postData() || "null"); } catch { /* bleibt null */ }
+      st.logins.push({ body, type: req.headers()["content-type"] || "", auth });
+      const forced = st.next.shift();
+      if (forced) return route.fulfill(forced);
+      if (!st.login) return route.fulfill(json(409, { ok: false, error: NO_LOGIN }));
+      const nameOk = typeof body?.username === "string" && body.username.toLowerCase() === USER.toLowerCase();
+      if (nameOk && body.password === PASS) {
+        st.valid = true;
+        return route.fulfill(json(200, { ok: true, token: SESSION, username: USER, expires_days: 90 }));
+      }
+      return route.fulfill(json(401, { ok: false, error: WRONG }));
+    }
+    if (u.pathname === "/api/logout") {
+      st.logouts.push(auth);
+      if (st.logoutFail) return route.abort();
+      const revoked = auth === "Bearer " + SESSION && st.valid;
+      if (revoked) st.valid = false;
+      return route.fulfill(json(200, { ok: true, revoked }));
+    }
+    const session = auth === "Bearer " + SESSION;
+    if (session && !st.valid) return route.fulfill(json(401, { detail: SESSION_ENDED }));   // wie app/auth.py
+    const headers = session ? { ...req.headers(), authorization: "Bearer " + TOKEN } : undefined;
+    if (u.pathname === "/api/status" && auth) {
+      const resp = await route.fetch(headers ? { headers } : undefined);
+      if (resp.status() !== 200) return route.fulfill({ response: resp });
+      const body = await resp.json();
+      body.auth = session ? { kind: "session", username: USER } : body.auth || { kind: "token", username: null };
+      return route.fulfill({ response: resp, json: body });
+    }
+    return route.fallback(headers ? { headers } : undefined);
+  });
+  return st;
+}
+// Das Passwort darf nirgends landen: Speicher, Toasts, Konsole, Seitentext, andere Anfragen als /api/login – und nach
+// dem Schließen des Dialogs auch nicht mehr in einem Eingabefeld.
+async function noPasswordLeak(page, rec, pass = PASS) {
+  const core = pass.trim();
+  const hits = await page.evaluate((p) => {
+    const out = [];
+    for (const s of [localStorage, sessionStorage]) {
+      for (let i = 0; i < s.length; i++) if ((s.key(i) + "=" + s.getItem(s.key(i))).includes(p)) out.push("storage " + s.key(i));
+    }
+    if ((window.__toasts || []).some((t) => t.includes(p)) || document.getElementById("toast").textContent.includes(p)) out.push("toast");
+    if (document.body.innerText.includes(p)) out.push("Seitentext");
+    if (!document.getElementById("token-dialog").open) for (const e of document.querySelectorAll("input")) if (e.value.includes(p)) out.push("input#" + e.id);
+    return out;
+  }, core);
+  for (const line of rec.console) if (line.includes(core)) hits.push("Konsole: " + line);
+  for (const a of rec.api) if (a.path !== "/api/login" && JSON.stringify(a).includes(core)) hits.push("Anfrage " + a.method + " " + a.path);
+  assert.deepEqual(hits, [], "Passwort aufgetaucht");
+  assert.deepEqual(await page.context().cookies(), [], "keine Cookies (nur Bearer-Header)");
+}
+const isOpen = (page) => page.evaluate(() => document.getElementById("token-dialog").open);
+const activeId = (page) => page.evaluate(() => document.activeElement && document.activeElement.id);
+const stored = (page) => page.evaluate(() => localStorage.getItem("jarvis.token"));
+const loginView = (page) => page.waitForSelector("#token-dialog[open] #login-form:not([hidden])");
+const tokenView = (page) => page.waitForSelector("#token-dialog[open] #token-form:not([hidden])");
+
 async function test(name, fn) {
   if (ONLY && !ONLY.split("|").some((part) => name.includes(part))) return;
   current = { name, recs: [], contexts: [], pages: [] };
@@ -197,7 +294,8 @@ async function test(name, fn) {
     await fake("/_test/reset", {});
     await fn();
     for (const rec of current.recs) {
-      const unexpected = rec.httpErrors.filter((e) => !rec.allow.has(e) && !e.endsWith(" /favicon.ico"));
+      const unexpected = rec.httpErrors.filter((e) => !rec.allow.has(e) && !e.endsWith(" /favicon.ico")
+        && !(!SERVER_LOGIN && LOGIN_ROUTE_404.test(e)));
       assert.deepEqual(unexpected, [], "unerwartete HTTP-Fehlerantworten");
     }
     console.log("ok   " + name);
@@ -215,9 +313,13 @@ async function test(name, fn) {
 await test("erster Aufruf ohne Token: Dialog, Token wird gespeichert, Status ok", async () => {
   const { page, rec } = await open({ token: null });
   assert.equal(await page.title(), "JARVIS");
-  await page.waitForSelector("#token-dialog[open]");
+  // Testserver ohne eingerichtete Anmeldung → Token-Formular wie bisher
+  await tokenView(page);
+  assert.ok(await page.locator("#login-form").isHidden(), "ohne Login kein Namens-/Passwortformular");
+  assert.equal(await activeId(page), "token-input", "Fokus im Token-Feld");
   await waitText(page, "#ns-licht", "Zugang fehlt");
-  assert.deepEqual(rec.api.map((a) => a.method + " " + a.path).filter((a) => a !== "GET /api/health"), [], "ohne Token keine Daten-Anfragen");
+  assert.deepEqual(rec.api.map((a) => a.method + " " + a.path).filter((a) => a !== "GET /api/health" && a !== "GET /api/auth/info"), [],
+    "ohne Token keine Daten-Anfragen");
   await shot(page, "first-open");
   await page.fill("#token-input", TOKEN);
   await page.click("#token-form button[type=submit]");
@@ -233,8 +335,9 @@ await test("erster Aufruf ohne Token: Dialog, Token wird gespeichert, Status ok"
   assert.equal(await text(page, "#nv-licht"), "AUS");
   assert.equal(await text(page, "#nv-klima"), "21,4 °C");
   assert.equal(await text(page, "#nv-skripte"), "0 AKTIV");
-  const authed = rec.api.filter((a) => a.path !== "/api/health");
+  const authed = rec.api.filter((a) => a.path !== "/api/health" && a.path !== "/api/auth/info");
   assert.ok(authed.length >= 4 && authed.every((a) => a.auth === "Bearer " + TOKEN), "Bearer-Token bei jeder API-Anfrage");
+  assert.ok(rec.api.filter((a) => a.path === "/api/auth/info").every((a) => a.auth === ""), "/api/auth/info ohne Token");
   await page.reload();
   await loaded(page);
   assert.equal(await page.evaluate(() => document.getElementById("token-dialog").open), false, "nach Neuladen kein Dialog");
@@ -702,23 +805,325 @@ await test("429 (gemockt): Sperrtext als Toast, Knoten 'gesperrt', danach Status
   await loaded(page);
 });
 
-await test("System: Diagnose-Werte und 'Token vergessen'", async () => {
-  const { page } = await open();
+await test("System: Diagnose-Werte und 'Abmelden' mit dem API-Token (Server beendet nichts, Browser vergisst den Token)", async () => {
+  const { page, rec } = await open();
   await loaded(page);
   await openPanel(page, "#n-system", "system");
   await waitText(page, "#sys-server", "erreichbar");
   await waitText(page, "#sys-llm", "LLM aus · Regeln");
   assert.match(await text(page, "#sys-lat"), /^\d+ ms$/);
   assert.match(await text(page, "#sys-note"), /Kein Modell konfiguriert/);
+  if (SERVER_LOGIN) await waitText(page, "#sys-auth", "API-Token");
+  assert.equal(await text(page, "#logout"), "Abmelden");
   await page.click("#logout");
-  await page.waitForSelector("#token-dialog[open]");
+  await tokenView(page);
+  assert.deepEqual(rec.api.filter((a) => a.path === "/api/logout").map((a) => a.method + " " + a.auth), ["POST Bearer " + TOKEN],
+    "Abmelden schickt /api/logout mit dem Token");
   assert.equal(await page.evaluate(() => localStorage.getItem("jarvis.token")), null);
+  assert.equal(await text(page, "#sys-auth"), "–");
   assert.ok(await page.locator("#panel-system").isHidden() || !(await page.locator("#panel-system").evaluate((p) => p.classList.contains("open"))));
   await page.fill("#token-input", TOKEN);
   await page.press("#token-input", "Enter");
   await page.waitForFunction(() => !document.getElementById("token-dialog").open);
   assert.equal(await page.evaluate(() => localStorage.getItem("jarvis.token")), TOKEN);
   await loaded(page);
+});
+
+// ---------- Anmeldung mit Name + Passwort (gemockt, siehe mockLogin) ----------
+await test("Anmelden (gemockt, Login eingerichtet): Dialog mit Name + Passwort für Passwortmanager, ohne Daten-Anfragen", async () => {
+  const { page, rec } = await open({ token: null, goto: false });
+  const st = await mockLogin(page);
+  await page.goto(BASE + "/");
+  await loginView(page);
+  assert.ok(await page.locator("#token-form").isHidden(), "Token-Formular verborgen");
+  assert.equal(await text(page, "#token-title"), "Anmelden");
+  const f = await page.evaluate(() => {
+    const u = document.getElementById("login-user"), p = document.getElementById("login-pass");
+    return {
+      u: [u.type, u.name, u.autocomplete, u.required, u.labels[0] && u.labels[0].textContent],
+      p: [p.type, p.name, p.autocomplete, p.required, p.labels[0] && p.labels[0].textContent],
+      sameForm: u.form === p.form && u.form.id === "login-form", tokenForm: document.getElementById("token-input").form.id,
+    };
+  });
+  assert.deepEqual(f.u, ["text", "username", "username", true, "Benutzername"]);
+  assert.deepEqual(f.p, ["password", "password", "current-password", true, "Passwort"]);
+  assert.ok(f.sameForm, "Name und Passwort in einem eigenen Formular");
+  assert.equal(f.tokenForm, "token-form", "Token-Feld in einem anderen Formular (Passwortmanager)");
+  assert.equal(await activeId(page), "login-user", "Fokus im Namensfeld");
+  assert.ok(await page.locator("#to-token").isVisible(), "Umschalter zum API-Token");
+  await waitText(page, "#ns-licht", "Zugang fehlt");
+  assert.ok(st.info >= 1, "/api/auth/info gefragt");
+  assert.deepEqual(rec.api.map((a) => a.method + " " + a.path).filter((a) => a !== "GET /api/health" && a !== "GET /api/auth/info"), [],
+    "ohne Anmeldung keine Daten-Anfragen");
+  // Passwort anzeigen und wieder verbergen
+  await page.fill("#login-user", USER);
+  await page.fill("#login-pass", PASS);
+  await page.check("#login-show");
+  assert.equal(await page.getAttribute("#login-pass", "type"), "text");
+  await shot(page, "login-m390");
+  await page.uncheck("#login-show");
+  assert.equal(await page.getAttribute("#login-pass", "type"), "password");
+  // Escape schließt; das Passwort bleibt nicht im Formular stehen
+  await page.check("#login-show");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.getElementById("token-dialog").open);
+  assert.equal(await page.inputValue("#login-pass"), "", "Passwortfeld geleert");
+  assert.equal(await page.getAttribute("#login-pass", "type"), "password", "wieder verdeckt");
+  assert.equal(st.logins.length, 0, "Escape meldet nicht an");
+  // nächste Aktion fragt wieder – im Anmelde-Dialog, ohne Anfrage
+  await openPanel(page, "#n-licht", "licht");
+  await page.click("#led-on");
+  await loginView(page);
+  assert.equal(toolCalls(rec, "led_power").length, 0);
+  await noPasswordLeak(page, rec);
+});
+
+await test("Anmelden (gemockt): falsches Passwort → Meldung im Dialog, Name bleibt; richtig → Sitzungs-Token gespeichert, Daten laden", async () => {
+  const { page, rec } = await open({ token: null, goto: false });
+  const st = await mockLogin(page);
+  rec.allow.add("401 /api/login");
+  await page.goto(BASE + "/");
+  await loginView(page);
+  await page.fill("#login-user", "tony");   // Groß-/Kleinschreibung egal (Server vergleicht ohne)
+  await page.fill("#login-pass", "falsch-falsch");
+  await page.click("#login-go");
+  await waitText(page, "#login-err", WRONG);
+  assert.ok(await isOpen(page), "Dialog bleibt offen");
+  assert.equal(await page.inputValue("#login-user"), "tony", "eingegebener Name bleibt stehen");
+  assert.equal(await page.inputValue("#login-pass"), "", "falsches Passwort geleert");
+  assert.equal(await activeId(page), "login-pass", "Fokus im Passwortfeld");
+  assert.equal(await stored(page), null, "nichts gespeichert");
+  assert.ok(await page.locator("#token-err").isHidden());
+  await shot(page, "login-m390-wrong");
+  await page.fill("#login-pass", PASS);
+  await page.press("#login-pass", "Enter");
+  await page.waitForFunction(() => !document.getElementById("token-dialog").open);
+  assert.equal(st.logins.length, 2);
+  assert.deepEqual(st.logins[1].body, { username: "tony", password: PASS }, "genau Name + Passwort, Passwort nicht getrimmt");
+  assert.match(st.logins[1].type, /^application\/json\b/);
+  assert.equal(st.logins[1].auth, "", "Anmeldung ohne Authorization-Header");
+  assert.equal(await stored(page), SESSION, "Sitzungs-Token unter jarvis.token");
+  await loaded(page);
+  const authed = rec.api.filter((a) => !["/api/health", "/api/auth/info", "/api/login"].includes(a.path));
+  assert.ok(authed.length >= 4 && authed.every((a) => a.auth === "Bearer " + SESSION), "Sitzungs-Token als Bearer bei jeder API-Anfrage");
+  assert.ok(await page.locator("#login-err").isHidden(), "Fehlermeldung weg");
+  await openPanel(page, "#n-system", "system");
+  await waitText(page, "#sys-auth", "Angemeldet als Tony");
+  await shot(page, "login-m390-system");
+  await noPasswordLeak(page, rec);
+  await page.reload();
+  await loaded(page);
+  assert.equal(await isOpen(page), false, "nach Neuladen angemeldet");
+  assert.equal(st.logins.length, 2, "kein neues Anmelden nach Neuladen");
+});
+
+await test("Anmelden (gemockt): Sperre 429, besetzt 503 und am PC entfernter Login 409 – Meldungen im Dialog", async () => {
+  const { page, rec } = await open({ token: null, goto: false });
+  const st = await mockLogin(page);
+  for (const s of [429, 503, 409]) rec.allow.add(s + " /api/login");
+  await page.goto(BASE + "/");
+  await loginView(page);
+  const LOCK = "Zu viele Fehlversuche. Gesperrt für 42 s.";
+  st.next.push({ status: 429, headers: { "Retry-After": "42" }, contentType: "application/json", body: JSON.stringify({ ok: false, error: LOCK }) });
+  await page.fill("#login-user", USER);
+  await page.fill("#login-pass", PASS);
+  await page.click("#login-go");
+  await waitText(page, "#login-err", LOCK);
+  assert.ok(await isOpen(page));
+  assert.equal(await stored(page), null);
+  await shot(page, "login-m390-locked");
+  // ohne Text: Wartezeit aus Retry-After
+  st.next.push({ status: 429, headers: { "Retry-After": "17" }, body: "" });
+  await page.click("#login-go");
+  await waitText(page, "#login-err", "Zu viele Fehlversuche. Bitte 17 s warten.");
+  st.next.push(json(503, { ok: false, error: BUSY }));
+  await page.click("#login-go");
+  await waitText(page, "#login-err", BUSY);
+  // 422 wie vom echten Server (nur der feste Text) …
+  rec.allow.add("422 /api/login");
+  st.next.push(json(422, { ok: false, error: INVALID }));
+  await page.click("#login-go");
+  await waitText(page, "#login-err", INVALID);
+  // … und eine fremde Antwort mit Validierungsdetails (z. B. älterer Server): die könnten die Eingabe enthalten → nie zeigen
+  st.next.push(json(422, { detail: [{ loc: ["body", "password"], msg: "x", input: PASS }] }));
+  await page.click("#login-go");
+  await waitText(page, "#login-err", "Anmeldung fehlgeschlagen (HTTP 422).");
+  st.login = false;   // Login am PC entfernt, während der Dialog offen ist
+  await page.click("#login-go");
+  await waitText(page, "#login-err", NO_LOGIN);
+  assert.equal(st.logins.length, 6);
+  await page.click("#to-token");
+  await tokenView(page);
+  assert.ok(await page.locator("#login-hint").isVisible(), "Hinweis, wie man den Login einrichtet");
+  assert.ok(await page.locator("#to-login").isHidden(), "kein Umschalter mehr ohne Login");
+  assert.equal(await activeId(page), "token-input");
+  assert.equal(await stored(page), null);
+  assert.ok(!(await toasts(page)).some((t) => /Fehlversuche|Anmeldung|Kein Login|Ungültige Anfrage/.test(t)), "Anmeldefehler stehen im Dialog, nicht als Toast");
+  await noPasswordLeak(page, rec);
+});
+
+await test("Anmelden (gemockt): zum API-Token-Formular und zurück, Anmelden mit dem API-Token geht weiter", async () => {
+  const { page, rec } = await open({ token: null, goto: false });
+  const st = await mockLogin(page);
+  await page.goto(BASE + "/");
+  await loginView(page);
+  await page.click("#to-token");
+  await tokenView(page);
+  assert.ok(await page.locator("#login-form").isHidden());
+  assert.equal(await text(page, "#token-title"), "Zugang");
+  assert.equal(await activeId(page), "token-input", "Fokus im Token-Feld");
+  assert.ok(await page.locator("#login-hint").isHidden(), "kein Einrichtungs-Hinweis (Login ist eingerichtet)");
+  assert.ok(await page.locator("#to-login").isVisible());
+  await shot(page, "login-m390-token");
+  await page.click("#to-login");
+  await loginView(page);
+  assert.equal(await activeId(page), "login-user", "Fokus zurück im Namensfeld");
+  // per Tastatur umschalten
+  await page.focus("#to-token");
+  await page.keyboard.press("Enter");
+  await tokenView(page);
+  await page.fill("#token-input", TOKEN);
+  await page.click("#token-form button[type=submit]");
+  await page.waitForFunction(() => !document.getElementById("token-dialog").open);
+  assert.equal(await stored(page), TOKEN);
+  await loaded(page);
+  const authed = rec.api.filter((a) => !["/api/health", "/api/auth/info"].includes(a.path));
+  assert.ok(authed.length >= 4 && authed.every((a) => a.auth === "Bearer " + TOKEN), "API-Token als Bearer");
+  assert.equal(st.logins.length, 0, "kein /api/login beim Token-Weg");
+  await openPanel(page, "#n-system", "system");
+  await waitText(page, "#sys-auth", "API-Token");
+});
+
+await test("Kein Login eingerichtet (gemockt) bzw. älterer Server ohne Anmeldung: Token-Formular, Einrichtungs-Hinweis nur wenn bekannt", async () => {
+  for (const variant of ["login:false", "404"]) {
+    const { page, rec, context } = await open({ token: null, goto: false });
+    if (variant === "404") {
+      await page.route("**/api/auth/info", (r) => r.fulfill(json(404, { detail: "Not Found" })));
+      rec.allow.add("404 /api/auth/info");
+    } else await mockLogin(page, { login: false });
+    await page.goto(BASE + "/");
+    await tokenView(page);
+    assert.ok(await page.locator("#login-form").isHidden(), variant + ": kein Anmeldeformular");
+    assert.ok(await page.locator("#to-login").isHidden(), variant + ": kein Umschalter");
+    assert.equal(await activeId(page), "token-input");
+    if (variant === "404") assert.ok(await page.locator("#login-hint").isHidden(), "älterer Server: kein Hinweis");
+    else {
+      assert.ok(await page.locator("#login-hint").isVisible(), "Hinweis zur Einrichtung am PC");
+      const hint = await text(page, "#login-hint");
+      assert.match(hint, /Install\.cmd/);
+      assert.match(hint, /python\.exe -m app\.setup_wizard login --secrets secrets\.yaml/);
+      await shot(page, "login-m390-nologin");
+    }
+    await context.close();
+  }
+});
+
+await test("Abmelden (gemockt): /api/logout mit dem Sitzungs-Token, Speicher leer, zurück zum Anmelde-Dialog; Netzfehler egal", async () => {
+  const { page, rec } = await open({ token: SESSION, goto: false });
+  const st = await mockLogin(page);
+  await page.goto(BASE + "/");
+  await loaded(page);
+  await openPanel(page, "#n-system", "system");
+  await waitText(page, "#sys-auth", "Angemeldet als Tony");
+  assert.equal(await text(page, "#logout"), "Abmelden");
+  await page.click("#logout");
+  await loginView(page);
+  assert.deepEqual(st.logouts, ["Bearer " + SESSION], "/api/logout mit genau diesem Sitzungs-Token");
+  assert.equal(await stored(page), null, "Speicher leer");
+  assert.equal(await page.inputValue("#login-user"), "", "nach dem Abmelden kein Name vorausgefüllt");
+  assert.equal(await activeId(page), "login-user");
+  assert.ok(await page.locator("#login-err").isHidden(), "keine Fehlermeldung nach dem Abmelden");
+  const n = rec.api.length;
+  await sleep(400);
+  assert.ok(rec.api.slice(n).every((a) => a.auth !== "Bearer " + SESSION), "keine Anfrage mehr mit der beendeten Sitzung");
+  // wieder anmelden – dann Abmelden, während der Server nicht antwortet: lokal trotzdem abgemeldet
+  await page.fill("#login-user", USER);
+  await page.fill("#login-pass", PASS);
+  await page.click("#login-go");
+  await page.waitForFunction(() => !document.getElementById("token-dialog").open);
+  assert.equal(await stored(page), SESSION);
+  await openPanel(page, "#n-system", "system");
+  await waitText(page, "#sys-auth", "Angemeldet als Tony");
+  st.logoutFail = true; rec.netFail = true;
+  await page.click("#logout");
+  await loginView(page);
+  assert.equal(st.logouts.length, 2);
+  assert.equal(await stored(page), null);
+  await noPasswordLeak(page, rec);
+});
+
+await test("Sitzung mitten in der Nutzung ungültig (gemockt, z. B. Passwort am PC geändert): 401 → 'Bitte erneut anmelden.'", async () => {
+  const { page, rec } = await open({ token: SESSION, goto: false });
+  const st = await mockLogin(page);
+  await page.goto(BASE + "/");
+  await loaded(page);
+  await openPanel(page, "#n-system", "system");
+  await waitText(page, "#sys-auth", "Angemeldet als Tony");
+  await page.keyboard.press("Escape");
+  await panelClosed(page, "system");
+  st.valid = false;
+  rec.allow.add("401 /api/tools/scripts_list");
+  await openPanel(page, "#n-skripte", "skripte");
+  await loginView(page);
+  await waitText(page, "#login-err", "Bitte erneut anmelden.");
+  assert.equal(await page.inputValue("#login-user"), USER, "Name vorausgefüllt");
+  assert.equal(await activeId(page), "login-pass", "Fokus im Passwortfeld");
+  assert.equal(await stored(page), null, "abgelehnter Sitzungs-Token gelöscht");
+  await shot(page, "login-m390-again");
+  await page.fill("#login-pass", PASS);
+  await page.press("#login-pass", "Enter");
+  await page.waitForFunction(() => !document.getElementById("token-dialog").open);
+  await until(async () => (await page.locator("#scripts .script").count()) === 2, "Skripte nach erneuter Anmeldung");
+  assert.equal(await stored(page), SESSION);
+  await noPasswordLeak(page, rec);
+
+  // abgelaufene Sitzung schon beim Öffnen der Seite: genau eine abgelehnte Anfrage, dann der Anmelde-Dialog
+  const second = await open({ token: SESSION, goto: false });
+  const st2 = await mockLogin(second.page);
+  st2.valid = false;
+  second.rec.allow.add("401 /api/status");
+  await second.page.goto(BASE + "/");
+  await loginView(second.page);
+  await waitText(second.page, "#login-err", "Bitte erneut anmelden.");
+  assert.equal(second.rec.api.filter((a) => a.auth === "Bearer " + SESSION).length, 1, "nur eine Anfrage mit der alten Sitzung");
+  assert.equal(await stored(second.page), null);
+});
+
+await test("Zugangs-Dialog 320×568 und Desktop (Anmelden mit Fehlermeldung, Token mit Hinweis): kein Querscrollen, Tap-Ziele ≥ 44 px", async () => {
+  for (const [viewport, touch, dpr] of [[{ width: 320, height: 568 }, true, 2], [{ width: 1280, height: 800 }, false, 1]]) {
+    for (const login of [true, false]) {
+      const { page, rec, context } = await open({ token: null, viewport, touch, dpr, goto: false });
+      await mockLogin(page, { login });
+      rec.allow.add("401 /api/login");
+      await page.goto(BASE + "/");
+      if (login) {
+        await loginView(page);
+        await page.fill("#login-user", "EinSehrLangerName_ohne-Leerzeichen.123");
+        await page.fill("#login-pass", "falsch-falsch");
+        await page.click("#login-go");
+        await waitText(page, "#login-err", WRONG);
+      } else await tokenView(page);
+      const w = viewport.width + " px " + (login ? "Anmelden" : "Token");
+      const g = await page.evaluate(() => {
+        const d = document.getElementById("token-dialog"), r = d.getBoundingClientRect();
+        const out = [...d.querySelectorAll("*")].filter((e) => { const q = e.getBoundingClientRect(); return q.width && (q.right > r.right + 0.5 || q.left < r.left - 0.5); })
+          .map((e) => e.tagName + "#" + e.id);
+        const small = [];
+        for (const e of d.querySelectorAll("button, input:not([type=checkbox]), label.chk")) {
+          const q = e.getBoundingClientRect();
+          if (q.width && (q.width < 43.5 || q.height < 43.5)) small.push((e.id || e.textContent.trim()) + " " + Math.round(q.width) + "x" + Math.round(q.height));
+        }
+        return { box: [r.left, r.right, r.top, r.bottom], iw: innerWidth, ih: innerHeight, sw: d.scrollWidth, cw: d.clientWidth,
+          page: document.scrollingElement.scrollWidth <= innerWidth, out: out.slice(0, 5), small };
+      });
+      assert.ok(g.box[0] >= 0 && g.box[1] <= g.iw && g.box[2] >= 0 && g.box[3] <= g.ih, w + ": Dialog im Bild " + JSON.stringify(g));
+      assert.ok(g.sw <= g.cw && g.page, w + ": Querscrollen " + JSON.stringify(g));
+      assert.deepEqual(g.out, [], w + ": Elemente ragen aus dem Dialog");
+      assert.deepEqual(g.small, [], w + ": Bedienelemente < 44 px");
+      await shot(page, "login-" + viewport.width + "-" + (login ? "login" : "token"));
+      await context.close();
+    }
+  }
 });
 
 await test("360×740: kein horizontales Scrollen, alles im Bild, Tap-Ziele ≥ 44 px", async () => {
@@ -1799,6 +2204,57 @@ await test("Layout 320/360 px, quer und Desktop: PC-Panel, Befehl-Panel und Leis
     }
     await context.close();
   }
+});
+
+await test("Anmelden am echten Server (Name + Passwort, scrypt): Sitzungs-Token, 'Angemeldet als', Abmelden beendet die Sitzung", async () => {
+  assert.ok(E2E && SERVER_LOGIN, "test_ui_browser.py muss eine secrets.yaml-Variante mit Login bereitstellen");
+  // Ohne Login: echte 409-Antwort mit genau dem Text, den auch die Mocks benutzen (zählt nicht als Fehlversuch)
+  const none = await fetch(BASE + "/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username: E2E.user, password: E2E.pass }) });
+  assert.equal(none.status, 409);
+  assert.deepEqual(await none.json(), { ok: false, error: NO_LOGIN }, "409-Text des echten Servers");
+  // Login am PC „einrichten“ wie der Assistent: neue Datei, dann in einem Schritt ersetzen – der Server liest neu
+  const swap = (from) => { fs.copyFileSync(from, E2E.file + ".tmp"); fs.renameSync(E2E.file + ".tmp", E2E.file); };
+  const original = E2E.file + ".orig";
+  fs.copyFileSync(E2E.file, original);
+  swap(E2E.variant);
+  try {
+    assert.deepEqual(await (await fetch(BASE + "/api/auth/info")).json(), { login: true }, "Server meldet eingerichteten Login");
+    const { page, rec } = await open({ token: null });
+    rec.allow.add("401 /api/login");
+    await loginView(page);
+    await page.fill("#login-user", E2E.user.toUpperCase());   // Name ohne Rücksicht auf Groß-/Kleinschreibung
+    await page.fill("#login-pass", "falsches-passwort");
+    await page.click("#login-go");
+    await waitText(page, "#login-err", WRONG);
+    assert.equal(await page.inputValue("#login-user"), E2E.user.toUpperCase());
+    await page.fill("#login-pass", E2E.pass);
+    await page.click("#login-go");
+    await page.waitForFunction(() => !document.getElementById("token-dialog").open, null, { timeout: 15000 });
+    const session = await stored(page);
+    assert.ok(session && session !== TOKEN && session.length >= 40, "Sitzungs-Token vom Server gespeichert");
+    await loaded(page);
+    const authed = rec.api.filter((a) => !["/api/health", "/api/auth/info", "/api/login"].includes(a.path));
+    assert.ok(authed.length >= 4 && authed.every((a) => a.auth === "Bearer " + session), "Sitzungs-Token als Bearer");
+    await openPanel(page, "#n-system", "system");
+    await waitText(page, "#sys-auth", "Angemeldet als " + E2E.user);
+    await shot(page, "login-real-system");
+    const out = page.waitForResponse((r) => new URL(r.url()).pathname === "/api/logout");
+    await page.click("#logout");
+    assert.deepEqual(await (await out).json(), { ok: true, revoked: true }, "Server beendet die Sitzung");
+    await loginView(page);
+    assert.equal(await stored(page), null);
+    const ended = await fetch(BASE + "/api/status", { headers: { Authorization: "Bearer " + session } });
+    assert.equal(ended.status, 401, "beendete Sitzung wird abgelehnt");
+    assert.deepEqual(await ended.json(), { detail: SESSION_ENDED }, "eigener Text für beendete Sitzungen");
+    await noPasswordLeak(page, rec, E2E.pass);
+  } finally {
+    swap(original);
+    fs.unlinkSync(original);
+    // Das falsche Passwort zählte in die Sperre pro IP (die beendete Sitzung nicht) – mit dem Token zurücksetzen
+    await fetch(BASE + "/api/status", { headers: { Authorization: "Bearer " + TOKEN } }).catch(() => {});
+  }
+  assert.deepEqual(await (await fetch(BASE + "/api/auth/info")).json(), { login: false }, "Original-secrets.yaml wieder aktiv");
 });
 
 await test("gesamt: keine JS-/Konsolenfehler, keine externen Anfragen, nie /api/confirm zum Server", async () => {

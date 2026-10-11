@@ -865,7 +865,8 @@ def test_token_created_once(tmp_path, capsys):
     assert secrets.read_bytes() == before
 
 
-@pytest.mark.parametrize("content", [b"api_token: kurz\n", b"api_token: [kaputt\n", b"- liste\n"])
+@pytest.mark.parametrize("content", [b"api_token: kurz\n", b"api_token: [kaputt\n", b"- liste\n",
+                                     b"api_token: 12345\n", b"\xff\xfeapi_token: x\n"])
 def test_token_never_overwrites_unusable_secrets(tmp_path, capsys, content):
     secrets = tmp_path / "secrets.yaml"
     secrets.write_bytes(content)
@@ -884,7 +885,7 @@ def test_info_prints_one_json_line(tmp_path, capsys):
     payload = json.loads(out)
     assert set(payload) == {"bind", "port", "local_url", "warnings", "desktop_enabled", "desktop_open_url",
                             "desktop_apps", "vision_model", "tts_enabled", "speak_replies", "stt_enabled", "stt_model",
-                            "stt_model_size"}
+                            "stt_model_size", "login_username"}
     assert payload["bind"] == "0.0.0.0" and payload["port"] == 8765
     assert payload["local_url"] == "http://127.0.0.1:8765/"
     assert any("llm.model" in w for w in payload["warnings"])
@@ -900,7 +901,7 @@ def test_info_without_warnings_and_custom_bind(tmp_path, capsys):
     assert payload == {"bind": "192.0.2.5", "port": 9000, "local_url": "http://192.0.2.5:9000/", "warnings": [],
                        "desktop_enabled": True, "desktop_open_url": True, "desktop_apps": ["Editor", "Rechner"],
                        "vision_model": None, "tts_enabled": True, "speak_replies": True, "stt_enabled": False,
-                       "stt_model": "small", "stt_model_size": "ca. 500 MB"}
+                       "stt_model": "small", "stt_model_size": "ca. 500 MB", "login_username": None}
 
 
 @pytest.mark.parametrize("bind,url", [("0.0.0.0", "http://127.0.0.1:1/"), ("127.0.0.1", "http://127.0.0.1:1/"),
@@ -1304,3 +1305,449 @@ def test_readme_references_in_wizard_match_headings():
     assert set(names) >= {"Sicherheit", "Modell auswählen"}, names
     for name in names:
         assert any(h == name or h.startswith(name) for h in plain), name
+
+
+# --------------------------------------------------------------------------------------------
+# Login (Benutzername + Passwort): python -m app.setup_wizard login --secrets PATH [--remove]
+# --------------------------------------------------------------------------------------------
+
+from app import login as loginlib  # noqa: E402
+from app.auth import SECRETS_HEADER  # noqa: E402
+
+PW = "geheim-123 ä"  # Testpasswort (mit Leerzeichen und Umlaut)
+TOKEN = "T" * 43  # Platzhalter-Token
+
+
+class SecretScriptedIO(ScriptedIO):
+    """Wie ScriptedIO; verdeckte Eingaben (secret) kommen aus derselben Antwortliste."""
+
+    def __init__(self, answers):
+        super().__init__(answers)
+        self.secret_prompts: list[str] = []
+
+    def secret(self, prompt: str) -> str:
+        self.secret_prompts.append(prompt)
+        return self.ask(prompt)
+
+
+@pytest.fixture
+def fast_hash(monkeypatch):
+    """Kleines scrypt-N für neue Hashes (geprüft wird immer mit den Parametern im Hash)."""
+    monkeypatch.setattr(loginlib, "SCRYPT_N", 2**8)
+
+
+def secrets_file(tmp_path: Path, login: dict | None = None, extra: dict | None = None) -> Path:
+    path = tmp_path / "secrets.yaml"
+    data: dict = {"api_token": TOKEN, **(extra or {})}
+    if login is not None:
+        data["login"] = login
+    path.write_text(SECRETS_HEADER + yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def existing_login(tmp_path: Path, name: str = "Max.M", password: str = PW) -> tuple[Path, dict]:
+    login = {"username": name, "password_hash": loginlib.hash_password(password)}
+    return secrets_file(tmp_path, login), login
+
+
+def run_login(path: Path, answers, *, remove: bool = False) -> tuple[int, SecretScriptedIO]:
+    scripted = SecretScriptedIO(answers)
+    return sw.login(path, remove=remove, io=scripted), scripted
+
+
+def assert_no_secret_output(scripted: SecretScriptedIO, capsys, *secrets_: str) -> None:
+    captured = capsys.readouterr()
+    text = scripted.text + "\n".join(scripted.prompts) + captured.out + captured.err
+    for secret in secrets_:
+        assert secret not in text
+
+
+def test_login_first_setup(tmp_path, fast_hash, capsys):
+    path = secrets_file(tmp_path, extra={"eigener_schluessel": [1, 2]})
+    code, scripted = run_login(path, ["  Max.M  ", PW, PW])
+    assert code == 0, scripted.text
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith(SECRETS_HEADER)
+    data = yaml.safe_load(text)
+    assert data["api_token"] == TOKEN and data["eigener_schluessel"] == [1, 2], "andere Schlüssel bleiben"
+    assert data["login"]["username"] == "Max.M"
+    stored = data["login"]["password_hash"]
+    assert stored.startswith("scrypt$256$8$1$") and loginlib.verify_password(PW, stored)
+    assert loginlib.read_login(path) == data["login"]
+    assert scripted.prompts[0] == sw.PROMPT_NAME_NEW
+    assert scripted.secret_prompts == [sw.PROMPT_PASSWORD_NEW, sw.PROMPT_PASSWORD_REPEAT]
+    assert "Gespeichert: Anmeldung als 'Max.M'" in scripted.text
+    assert "neu anmelden" not in scripted.text
+    assert_no_secret_output(scripted, capsys, PW, stored, stored.rsplit("$", 1)[1])
+    if os.name == "posix":
+        assert (path.stat().st_mode & 0o777) == 0o600
+    assert not list(tmp_path.glob(".secrets.yaml.*")), "keine Temp-Datei übrig"
+
+
+def test_login_production_hash_parameters(tmp_path, capsys):
+    """Ohne Test-Abkürzung: N=2^17, r=8, p=1 wie in app/login.py (ca. 0,5 s)."""
+    path = secrets_file(tmp_path)
+    code, scripted = run_login(path, ["Max", PW, PW])
+    assert code == 0, scripted.text
+    stored = yaml.safe_load(path.read_text(encoding="utf-8"))["login"]["password_hash"]
+    assert stored.startswith("scrypt$131072$8$1$") and loginlib.verify_password(PW, stored)
+
+
+def test_login_first_setup_enter_skips(tmp_path, capsys):
+    path = secrets_file(tmp_path)
+    before = path.read_bytes()
+    code, scripted = run_login(path, [""])
+    assert code == 0
+    assert path.read_bytes() == before, "nichts geschrieben"
+    assert scripted.secret_prompts == [], "kein Passwort gefragt"
+    assert "nur mit dem API-Token" in scripted.text and "Übersprungen" in scripted.text
+    assert sw.LOGIN_COMMAND in scripted.text
+
+
+def test_login_update_enter_keeps_everything(tmp_path, fast_hash):
+    path, login = existing_login(tmp_path)
+    before = path.read_bytes()
+    code, scripted = run_login(path, ["", ""])
+    assert code == 0, scripted.text
+    assert path.read_bytes() == before
+    assert scripted.prompts[0] == "Benutzername [Max.M]: "
+    assert "Eingerichtet ist der Benutzername 'Max.M'" in scripted.text
+    assert scripted.secret_prompts == [sw.PROMPT_PASSWORD_KEEP], "keine Wiederholung beim Behalten"
+    assert "Keine Änderung" in scripted.text
+
+
+def test_login_change_password_invalidates_sessions(tmp_path, fast_hash, capsys):
+    path, old = existing_login(tmp_path)
+    store = loginlib.SessionStore(tmp_path / "state" / "sessions.json", path)
+    session = store.create(loginlib.login_fingerprint(old))
+    assert store.check(session) == ("valid", "Max.M")
+    code, scripted = run_login(path, ["", "ganz neues Passwort", "ganz neues Passwort"])
+    assert code == 0, scripted.text
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert data["api_token"] == TOKEN and data["login"]["username"] == "Max.M"
+    assert loginlib.verify_password("ganz neues Passwort", data["login"]["password_hash"])
+    assert not loginlib.verify_password(PW, data["login"]["password_hash"])
+    assert "neu anmelden" in scripted.text
+    assert store.check(session)[0] == "ended", "alte Sitzung gilt nicht mehr (auch ohne Neustart)"
+    assert_no_secret_output(scripted, capsys, "ganz neues Passwort", data["login"]["password_hash"])
+
+
+def test_login_change_name_keeps_password(tmp_path, fast_hash):
+    path, old = existing_login(tmp_path)
+    code, scripted = run_login(path, ["Moritz_2", ""])
+    assert code == 0, scripted.text
+    login = loginlib.read_login(path)
+    assert login == {"username": "Moritz_2", "password_hash": old["password_hash"]}
+    assert "mit dem bisherigen Passwort" in scripted.text and "neu anmelden" in scripted.text
+
+
+def test_login_name_case_change_keeps_sessions(tmp_path, fast_hash):
+    path, old = existing_login(tmp_path)
+    store = loginlib.SessionStore(tmp_path / "sessions.json", path)
+    session = store.create(loginlib.login_fingerprint(old))
+    code, scripted = run_login(path, ["MAX.m", ""])
+    assert code == 0, scripted.text
+    assert loginlib.read_login(path)["username"] == "MAX.m", "gespeichert wie getippt"
+    assert "neu anmelden" not in scripted.text
+    assert store.check(session) == ("valid", "MAX.m"), "gleicher Fingerabdruck (Groß-/Kleinschreibung egal)"
+
+
+def test_login_mismatch_asks_again(tmp_path, fast_hash):
+    path = secrets_file(tmp_path)
+    code, scripted = run_login(path, ["Max", PW, PW + "x", PW, PW])
+    assert code == 0, scripted.text
+    assert "verschieden" in scripted.text
+    assert scripted.secret_prompts == [sw.PROMPT_PASSWORD_NEW, sw.PROMPT_PASSWORD_REPEAT] * 2
+    assert loginlib.verify_password(PW, loginlib.read_login(path)["password_hash"])
+
+
+def test_login_too_short_and_too_long_asks_again(tmp_path, fast_hash):
+    path = secrets_file(tmp_path)
+    code, scripted = run_login(path, ["Max", "kurz", "x" * 257, "achtzei8", "achtzei8"])
+    assert code == 0, scripted.text
+    assert "mindestens 8 Zeichen" in scripted.text and "höchstens 256 Zeichen" in scripted.text
+    assert loginlib.verify_password("achtzei8", loginlib.read_login(path)["password_hash"])
+
+
+def test_login_empty_password_on_first_setup_is_not_accepted(tmp_path, fast_hash):
+    path = secrets_file(tmp_path)
+    before = path.read_bytes()
+    code, scripted = run_login(path, ["Max", "", "", ""])
+    assert code == 1
+    assert path.read_bytes() == before
+    assert "mindestens 8 Zeichen" in scripted.text and "Zu viele ungültige Eingaben" in scripted.text
+
+
+def test_login_three_mismatches_abort_unchanged(tmp_path, fast_hash):
+    path, _ = existing_login(tmp_path)
+    before = path.read_bytes()
+    code, scripted = run_login(path, ["", PW, "a" * 8, PW, "b" * 8, PW, "c" * 8])
+    assert code == 1
+    assert path.read_bytes() == before
+    assert scripted.text.count("verschieden") == 3
+
+
+def test_login_password_not_trimmed(tmp_path, fast_hash):
+    path = secrets_file(tmp_path)
+    padded = "  mit Rand  "
+    code, _ = run_login(path, ["Max", padded, padded])
+    assert code == 0
+    stored = loginlib.read_login(path)["password_hash"]
+    assert loginlib.verify_password(padded, stored) and not loginlib.verify_password(padded.strip(), stored)
+
+
+@pytest.mark.parametrize("bad", ["Max Mustermann", "Mäx", "a" * 33, "max@home"])
+def test_login_invalid_name_asks_again(tmp_path, fast_hash, bad):
+    path = secrets_file(tmp_path)
+    code, scripted = run_login(path, [bad, "Max_1", PW, PW])
+    assert code == 0, scripted.text
+    assert loginlib.read_login(path)["username"] == "Max_1"
+    assert scripted.prompts.count(sw.PROMPT_NAME_NEW) == 2
+    assert "Der Benutzername darf" in scripted.text
+
+
+def test_login_three_invalid_names_abort_unchanged(tmp_path):
+    path = secrets_file(tmp_path)
+    before = path.read_bytes()
+    code, scripted = run_login(path, ["a b", "ä", "x" * 40])
+    assert code == 1
+    assert path.read_bytes() == before
+    assert scripted.secret_prompts == []
+    assert "höchstens 32 Zeichen" in scripted.text and "Zu viele ungültige Eingaben" in scripted.text
+
+
+@pytest.mark.parametrize("answers", [[], ["Max"], ["Max", PW], ["Max", KeyboardInterrupt], ["Max", PW, EOFError]])
+def test_login_abort_leaves_file_unchanged(tmp_path, answers):
+    path = secrets_file(tmp_path)
+    before = path.read_bytes()
+    code, scripted = run_login(path, answers)
+    assert code == 1
+    assert path.read_bytes() == before
+    assert "Abgebrochen – secrets.yaml wurde nicht verändert." in scripted.text
+
+
+def test_login_remove(tmp_path, fast_hash, capsys):
+    path, old = existing_login(tmp_path)
+    store = loginlib.SessionStore(tmp_path / "sessions.json", path)
+    session = store.create(loginlib.login_fingerprint(old))
+    assert sw.main(["login", "--secrets", str(path), "--remove"]) == 0
+    out = capsys.readouterr().out
+    assert "Login entfernt" in out and old["password_hash"] not in out
+    text = path.read_text(encoding="utf-8")
+    assert text.startswith(SECRETS_HEADER) and yaml.safe_load(text) == {"api_token": TOKEN}
+    assert store.check(session)[0] == "ended", "Sitzungen ungültig"
+    before = path.read_bytes()
+    assert sw.main(["login", "--secrets", str(path), "--remove"]) == 0
+    assert "nichts zu entfernen" in capsys.readouterr().out
+    assert path.read_bytes() == before
+
+
+def test_login_remove_broken_entry(tmp_path, capsys):
+    path = secrets_file(tmp_path, {"username": "x y", "password_hash": "kaputt"})
+    assert sw.main(["login", "--secrets", str(path), "--remove"]) == 0
+    assert yaml.safe_load(path.read_text(encoding="utf-8")) == {"api_token": TOKEN}
+
+
+def test_login_broken_entry_is_replaced(tmp_path, fast_hash):
+    path = secrets_file(tmp_path, {"username": "Max", "password_hash": "scrypt$kaputt"})
+    code, scripted = run_login(path, ["Max", PW, PW])
+    assert code == 0, scripted.text
+    assert "ist ungültig" in scripted.text
+    assert scripted.prompts[0] == sw.PROMPT_NAME_NEW, "ungültiger Eintrag zählt nicht als eingerichtet"
+    assert loginlib.verify_password(PW, loginlib.read_login(path)["password_hash"])
+
+
+@pytest.mark.parametrize("content", [b"api_token: [kaputt\n", b"- liste\n", b"\xff\xfeapi_token: x\n", b"42\n"])
+@pytest.mark.parametrize("remove", [False, True])
+def test_login_unreadable_secrets_exit_2_unchanged(tmp_path, capsys, content, remove):
+    path = tmp_path / "secrets.yaml"
+    path.write_bytes(content)
+    args = ["login", "--secrets", str(path)] + (["--remove"] if remove else [])
+    assert sw.main(args) == 2
+    captured = capsys.readouterr()
+    assert "bleibt unverändert" in captured.err and "Traceback" not in captured.err
+    assert "Benutzername (" not in captured.out, "nichts gefragt"
+    assert path.read_bytes() == content
+
+
+def test_login_secrets_is_a_directory_exit_2(tmp_path, capsys):
+    path = tmp_path / "secrets.yaml"
+    path.mkdir()
+    assert sw.main(["login", "--secrets", str(path)]) == 2
+    assert "Traceback" not in capsys.readouterr().err
+
+
+def test_login_write_error_exit_2(tmp_path, fast_hash, monkeypatch, capsys):
+    path = secrets_file(tmp_path)
+    before = path.read_bytes()
+
+    def denied(*args, **kwargs):
+        raise PermissionError(13, "Zugriff verweigert")
+
+    monkeypatch.setattr(loginlib, "write_login", denied)
+    code, _ = run_login(path, ["Max", PW, PW])
+    assert code == 2
+    assert "Zugriff verweigert" in capsys.readouterr().err
+    assert path.read_bytes() == before
+
+
+def test_login_without_secrets_file_then_token_keeps_login(tmp_path, fast_hash, capsys):
+    """Login vor dem Token eingerichtet (secrets.yaml fehlte): 'token' ergänzt den Token, der Login bleibt."""
+    path = tmp_path / "secrets.yaml"
+    code, _ = run_login(path, ["Max", PW, PW])
+    assert code == 0
+    created = loginlib.read_login(path)
+    assert created["username"] == "Max" and "api_token" not in yaml.safe_load(path.read_text(encoding="utf-8"))
+    capsys.readouterr()
+    assert sw.main(["token", "--secrets", str(path)]) == 0
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    assert len(data["api_token"]) >= 32 and data["api_token"] in capsys.readouterr().out
+    assert data["login"] == created and path.read_text(encoding="utf-8").startswith(SECRETS_HEADER)
+
+
+def test_token_then_login_then_token_keeps_both(tmp_path, fast_hash, capsys):
+    path = tmp_path / "secrets.yaml"
+    assert sw.main(["token", "--secrets", str(path)]) == 0
+    token = yaml.safe_load(path.read_text(encoding="utf-8"))["api_token"]
+    assert "Benutzername und Passwort" in capsys.readouterr().out
+    assert run_login(path, ["Max", PW, PW])[0] == 0
+    before = path.read_bytes()
+    assert sw.main(["token", "--secrets", str(path)]) == 0
+    assert capsys.readouterr().out.strip() == sw.TOKEN_EXISTS_MESSAGE
+    assert path.read_bytes() == before
+    assert yaml.safe_load(before)["api_token"] == token
+
+
+def test_info_reports_login_username(tmp_path, fast_hash, capsys):
+    config = tmp_path / "config.yaml"
+    sw.main(["configure", "--config", str(config), "--non-interactive"])
+    capsys.readouterr()
+    assert sw.main(["info", "--config", str(config)]) == 0
+    assert json.loads(capsys.readouterr().out)["login_username"] is None
+    path, _ = existing_login(tmp_path, name="Max.M")
+    assert sw.main(["info", "--config", str(config)]) == 0, "Standard: secrets.yaml neben config.yaml"
+    out = capsys.readouterr().out
+    assert json.loads(out)["login_username"] == "Max.M"
+    assert "scrypt" not in out
+    other = tmp_path / "anders" / "secrets.yaml"
+    assert sw.main(["info", "--config", str(config), "--secrets", str(other)]) == 0
+    assert json.loads(capsys.readouterr().out)["login_username"] is None, "fehlende Datei"
+    path.write_text("api_token: [kaputt\n", encoding="utf-8")
+    assert sw.main(["info", "--config", str(config), "--secrets", str(path)]) == 0
+    assert json.loads(capsys.readouterr().out)["login_username"] is None, "unlesbar -> null, kein Fehler"
+
+
+def test_login_subprocess_reads_stdin_without_terminal(tmp_path):
+    """Ohne Terminal (wie in Tests/Automatisierung): Zeilen von stdin, das Passwort erscheint nirgends."""
+    path = secrets_file(tmp_path)
+    proc = subprocess.run(
+        [sys.executable, "-m", "app.setup_wizard", "login", "--secrets", str(path)], cwd=PROJECT_DIR,
+        input=f"Max\r\n{PW}\r\n{PW}\r\n", capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert PW not in proc.stdout + proc.stderr
+    assert sw.PROMPT_PASSWORD_NEW in proc.stdout and sw.PROMPT_PASSWORD_REPEAT in proc.stdout
+    login = loginlib.read_login(path)
+    assert login["username"] == "Max" and loginlib.verify_password(PW, login["password_hash"])
+    assert login["password_hash"] not in proc.stdout
+    again = subprocess.run(
+        [sys.executable, "-m", "app.setup_wizard", "login", "--secrets", str(path)], cwd=PROJECT_DIR,
+        input="", capture_output=True, text=True, encoding="utf-8", timeout=60,
+    )
+    assert again.returncode == 1 and "Traceback" not in again.stderr, "Dateiende = abgebrochen"
+    assert loginlib.read_login(path) == login
+
+
+class _Pty:
+    """Startet `python -m app.setup_wizard ...` in einem Pseudo-Terminal (stdin ist ein Terminal → getpass)."""
+
+    def __init__(self, args: list[str]) -> None:
+        import pty
+
+        self.output = b""
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:  # Kindprozess
+            try:
+                os.chdir(PROJECT_DIR)
+                os.execv(sys.executable, [sys.executable, "-m", "app.setup_wizard", *args])
+            finally:
+                os._exit(127)
+
+    def _pump(self, seconds: float) -> None:
+        import select
+        import time
+
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            ready, _, _ = select.select([self.fd], [], [], 0.05)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(self.fd, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            self.output += chunk
+
+    def expect(self, text: str, seconds: float = 30) -> None:
+        import time
+
+        deadline = time.monotonic() + seconds
+        while text.encode("utf-8") not in self.output and time.monotonic() < deadline:
+            self._pump(0.1)
+        assert text.encode("utf-8") in self.output, self.output.decode("utf-8", "replace")
+        self._pump(0.3)  # getpass schaltet das Echo evtl. erst nach der Frage ab
+
+    def send(self, data: bytes) -> None:
+        os.write(self.fd, data)
+
+    def finish(self, seconds: float = 30) -> int:
+        import time
+
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            self._pump(0.1)
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self._pump(0.2)
+                return os.waitstatus_to_exitcode(status)
+        os.kill(self.pid, 9)
+        os.waitpid(self.pid, 0)
+        raise AssertionError("Prozess endet nicht:\n" + self.output.decode("utf-8", "replace"))
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Pseudo-Terminal nur unter Linux/macOS")
+def test_login_in_terminal_hides_password(tmp_path):
+    """Im Terminal (wie im Konsolenfenster von Install.cmd): Name sichtbar, Passwort nie (getpass)."""
+    path = secrets_file(tmp_path)
+    term = _Pty(["login", "--secrets", str(path)])
+    term.expect("Benutzername (Enter")
+    term.send(b"Terminal.Nutzer\n")
+    term.expect("Passwort (wird nicht angezeigt)")
+    term.send(PW.encode("utf-8") + b"\n")
+    term.expect("Passwort wiederholen")
+    term.send(PW.encode("utf-8") + b"\n")
+    code = term.finish()
+    text = term.output.decode("utf-8", "replace")
+    assert code == 0, text
+    assert "Terminal.Nutzer" in text, "Name wird beim Tippen angezeigt"
+    assert PW not in text and PW.split()[0] not in text, "Passwort wird nicht angezeigt"
+    login = loginlib.read_login(path)
+    assert login["username"] == "Terminal.Nutzer" and loginlib.verify_password(PW, login["password_hash"])
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Pseudo-Terminal nur unter Linux/macOS")
+def test_login_in_terminal_ctrl_c_at_password(tmp_path):
+    path = secrets_file(tmp_path)
+    before = path.read_bytes()
+    term = _Pty(["login", "--secrets", str(path)])
+    term.expect("Benutzername (Enter")
+    term.send(b"Max\n")
+    term.expect("Passwort (wird nicht angezeigt)")
+    term.send(b"\x03")
+    code = term.finish()
+    text = term.output.decode("utf-8", "replace")
+    assert code == 1, text
+    assert "Abgebrochen – secrets.yaml wurde nicht verändert." in text and "Traceback" not in text
+    assert path.read_bytes() == before

@@ -519,7 +519,18 @@
   }
   dialog h3 { margin: 0 0 10px; font: 700 17px/1 var(--hud); letter-spacing: .3em; text-transform: uppercase; color: var(--cy); text-shadow: 0 0 10px rgba(var(--cy-rgb), .5); }
   dialog code { font-family: var(--mono); color: var(--cy-2); }
-  .d-err { margin: 10px 0 0; padding: 8px 10px; font-size: 13.5px; color: #ffd5da; border: 1px solid rgba(255, 93, 108, .55); border-left: 3px solid var(--bad); background: rgba(255, 93, 108, .08); border-radius: 2px; }
+  .d-err { margin: 10px 0 0; padding: 8px 10px; font-size: 13.5px; color: #ffd5da; border: 1px solid rgba(255, 93, 108, .55); border-left: 3px solid var(--bad); background: rgba(255, 93, 108, .08); border-radius: 2px; overflow-wrap: anywhere; }
+  /* Zugang: Feldbeschriftungen, „anzeigen“-Kästchen, Umschalter Name/Passwort ↔ API-Token, Einrichtungs-Hinweis */
+  dialog .fl { display: block; margin: 12px 0 6px; font: 700 10px/1 var(--hud); letter-spacing: .22em; text-transform: uppercase; color: var(--muted); }
+  dialog .chk { display: flex; align-items: center; gap: 8px; min-height: 44px; margin-top: 2px; cursor: pointer; }
+  dialog .chk input { width: 20px; height: 20px; min-height: 0; margin: 0; padding: 0; flex: none; accent-color: var(--cy); }
+  button.swap {
+    display: block; width: 100%; min-height: 44px; margin: 8px 0 0; padding: 0 8px; cursor: pointer; border: 0; border-radius: 3px; background: none;
+    font: 600 13.5px/1.2 var(--ui); color: var(--cy-2); text-decoration: underline; text-decoration-color: rgba(var(--cy-rgb), .5); text-underline-offset: 3px;
+  }
+  button.swap:hover { color: #fff; background: rgba(var(--cy-rgb), .08); }
+  .d-hint { margin: 14px 0 0; padding: 9px 12px; font-size: 13px; color: var(--text); border: 1px solid var(--line); border-left: 3px solid var(--cy); background: rgba(var(--cy-rgb), .05); border-radius: 2px; overflow-wrap: anywhere; }
+  .d-hint code { font-size: 12px; }
   dialog.alarm { border-color: rgba(255, 93, 108, .65); box-shadow: 0 0 60px rgba(255, 93, 108, .25); background: linear-gradient(180deg, rgba(48, 10, 18, .98), rgba(14, 4, 8, .98)); }
   dialog.alarm::before { --b: rgba(255, 93, 108, .95); }
   dialog.alarm h3 { color: #ff8a96; text-shadow: 0 0 10px rgba(255, 93, 108, .6); }
@@ -778,10 +789,11 @@
       <dt>Stimme</dt><dd id="sys-tts">–</dd>
       <dt>Mikrofon</dt><dd id="sys-stt">–</dd>
       <dt>Bildschirm</dt><dd id="sys-vision">–</dd>
+      <dt>Zugang</dt><dd id="sys-auth">–</dd>
     </dl>
     <div class="sec two" style="margin-top:18px">
       <button class="b" type="button" id="sys-refresh">Status prüfen</button>
-      <button class="b" type="button" id="logout">Token vergessen</button>
+      <button class="b" type="button" id="logout">Abmelden</button>
     </div>
   </div>
 </section>
@@ -809,14 +821,30 @@
   </div>
 </section>
 
+<!-- Zugang: Anmeldung mit Name + Passwort (wenn am PC eingerichtet) oder mit dem API-Token. Zwei getrennte Formulare,
+     damit Passwortmanager nur das Anmeldeformular als Login erkennen. -->
 <dialog id="token-dialog" aria-labelledby="token-title">
+  <h3 id="token-title">Zugang</h3>
+  <!-- method/action nur als Sicherung, falls das Skript nicht läuft: dann nie ein Passwort in der URL (GET) -->
+  <form id="login-form" method="post" action="/api/login" autocomplete="on" hidden>
+    <p class="label">Mit dem Namen und Passwort anmelden, die am PC für JARVIS eingerichtet wurden.</p>
+    <label class="fl" for="login-user">Benutzername</label>
+    <input type="text" id="login-user" name="username" autocomplete="username" autocapitalize="none" autocorrect="off" spellcheck="false" maxlength="64" required aria-describedby="login-err">
+    <label class="fl" for="login-pass">Passwort</label>
+    <input type="password" id="login-pass" name="password" autocomplete="current-password" required aria-describedby="login-err">
+    <label class="label chk"><input type="checkbox" id="login-show" aria-controls="login-pass"> Passwort anzeigen</label>
+    <p class="d-err" id="login-err" role="alert" hidden></p>
+    <div class="row" style="margin-top:14px"><button class="b primary grow" type="submit" id="login-go">Anmelden</button></div>
+    <button class="swap" type="button" id="to-token">Mit API-Token anmelden</button>
+  </form>
   <form method="dialog" id="token-form">
-    <h3 id="token-title">Zugang</h3>
     <p class="label">API-Token eingeben. Der Installer zeigt ihn bei der Einrichtung (Schritt 6); er steht außerdem in <code>secrets.yaml</code> im JARVIS-Ordner (Eintrag <code>api_token</code>).</p>
     <input type="password" id="token-input" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Token" required minlength="20" aria-label="API-Token" aria-describedby="token-err">
-    <label class="label" style="display:flex;align-items:center;gap:8px;margin-top:8px"><input type="checkbox" id="token-show" style="width:20px;height:20px;min-height:0;margin:0;padding:0;flex:none;accent-color:#3be3ff"> Token anzeigen</label>
+    <label class="label chk"><input type="checkbox" id="token-show" aria-controls="token-input"> Token anzeigen</label>
     <p class="d-err" id="token-err" role="alert" hidden></p>
     <div class="row" style="margin-top:14px"><button class="b primary grow" type="submit">Speichern</button></div>
+    <p class="d-hint" id="login-hint" hidden>Bequemer mit Name und Passwort: am PC <code>Install.cmd</code> erneut ausführen oder im JARVIS-Ordner <code>.venv\Scripts\python.exe -m app.setup_wizard login --secrets secrets.yaml</code> starten.</p>
+    <button class="swap" type="button" id="to-login" hidden>Mit Name und Passwort anmelden</button>
   </form>
 </dialog>
 
@@ -2063,13 +2091,8 @@
     t.className = "toast show" + (bad ? " bad" : "");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => { t.className = "toast" + (bad ? " bad" : ""); }, ms || (bad ? 5000 : 2500));
-    // Ein offener Modal-Dialog liegt über dem Toast → Fehler (z. B. Sperre) zusätzlich im Token-Dialog zeigen
-    if (bad && $("token-dialog").open) showTokenError(text);
-  }
-  function showTokenError(text) {
-    const e = $("token-err");
-    e.textContent = text || "";
-    e.hidden = !text;
+    // Ein offener Modal-Dialog liegt über dem Toast → Fehler (z. B. Sperre) zusätzlich im Zugangs-Dialog zeigen
+    if (bad && $("token-dialog").open) showAuthError(text);
   }
 
   function el(tag, props = {}, ...children) {
@@ -2084,10 +2107,93 @@
     return node;
   }
 
+  // =====================================================================
+  //  Zugang: Name + Passwort (Sitzungs-Token vom Server) oder API-Token. Beides landet unter jarvis.token und geht
+  //  als Bearer-Header mit – keine Cookies. Das Passwort wird nie gespeichert, geloggt oder als Toast gezeigt.
+  // =====================================================================
+  // authInfo: {login: am PC eingerichtet?, known: Server kennt die Anmeldung überhaupt} – null = noch unbekannt
+  let authInfo = null, authInfoAt = -1e9, authInfoP = null;
+  let authView = "token", authTouched = false, authErrText = "", authReason = "";
+  let lastVia = null;     // womit der aktuelle Zugang entstand: "login" | "token" | null (unbekannt)
+  let authUser = "";      // zuletzt bekannter Name (nur im Speicher, für „Bitte erneut anmelden.“)
+  const REAUTH = "\u0000reauth";   // Marker: gespeicherter Zugang wurde abgelehnt (401) – Text je nach Zugangsart
+  function loadAuthInfo(maxAge = 0) {
+    if (authInfoP) return authInfoP;
+    if (authInfo && performance.now() - authInfoAt < maxAge) return Promise.resolve(authInfo);
+    authInfoP = (async () => {
+      const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 4000);
+      try {
+        const r = await fetch("/api/auth/info", { cache: "no-store", signal: ac.signal });
+        if (r.ok) {
+          const d = await r.json().catch(() => ({}));
+          authInfo = { login: d.login === true, known: true };
+        } else if (r.status === 404 || r.status === 405) {
+          authInfo = { login: false, known: false };   // älterer Server ohne Anmeldung per Name
+        }   // andere Fehler (403, 5xx): bisherigen Stand behalten
+      } catch { /* offline: bisherigen Stand behalten */ }
+      finally { clearTimeout(timer); }
+      authInfoAt = performance.now();
+      authInfoP = null;
+      return authInfo;
+    })();
+    return authInfoP;
+  }
+  const loginReady = () => !!(authInfo && authInfo.login);
+  // Bevorzugte Ansicht: Name + Passwort, wenn eingerichtet – außer der letzte Zugang kam per API-Token
+  const preferredView = () => (lastVia !== "token" && loginReady() ? "login" : "token");
+  function reauthText() {
+    const viaLogin = lastVia ? lastVia === "login" : loginReady();
+    return viaLogin ? "Bitte erneut anmelden." : "Token ungültig. Bitte erneut eingeben.";
+  }
+  function setAuthView(view, focus = true) {
+    const login = view === "login";
+    authView = login ? "login" : "token";
+    $("login-form").hidden = !login;
+    $("token-form").hidden = login;
+    $("token-title").textContent = login ? "Anmelden" : "Zugang";
+    $("to-login").hidden = !loginReady();
+    $("login-hint").hidden = !(authInfo && authInfo.known && !authInfo.login);
+    renderAuthError();
+    if (focus && $("token-dialog").open) focusAuth();
+  }
+  function focusAuth() {
+    const el = authView === "login" ? ($("login-user").value ? $("login-pass") : $("login-user")) : $("token-input");
+    el.focus();
+  }
+  function showAuthError(text) {
+    authErrText = text === REAUTH ? reauthText() : text || "";
+    renderAuthError();
+  }
+  function renderAuthError() {
+    for (const [id, view] of [["login-err", "login"], ["token-err", "token"]]) {
+      const on = authView === view && !!authErrText;
+      $(id).textContent = on ? authErrText : "";
+      $(id).hidden = !on;
+    }
+  }
+  function hideSecret(input, box) { input.type = "password"; box.checked = false; }
   function askToken(reason = "") {
     const d = $("token-dialog");
-    if (!d.open) { $("token-input").value = ""; showTokenError(reason); d.showModal(); }
-    else if (reason) showTokenError(reason);
+    if (d.open) { if (reason) { authReason = reason; showAuthError(reason); } return; }
+    // Beim Seitenstart kann die Abfrage /api/auth/info noch laufen → erst danach öffnen (richtige Ansicht, kein Springen)
+    if (!authInfo && authInfoP) { authInfoP.then(() => { if (!token) askToken(reason); }); return; }
+    $("token-input").value = ""; $("login-pass").value = "";
+    if (!$("login-user").value && authUser) $("login-user").value = authUser;
+    authTouched = false; authReason = reason;
+    authErrText = "";
+    setAuthView(preferredView(), false);
+    showAuthError(reason);
+    d.showModal();
+    focusAuth();
+    // Am PC kann die Anmeldung inzwischen eingerichtet oder entfernt worden sein → im Hintergrund nachfragen
+    loadAuthInfo(5000).then(() => {
+      if (!d.open) return;
+      if (authTouched) { setAuthView(authView, false); return; }   // nur Umschalter/Hinweis nachführen
+      const before = authView;
+      setAuthView(preferredView(), false);
+      if (authReason === REAUTH) showAuthError(REAUTH);
+      if (authView !== before) focusAuth();
+    });
   }
   function httpError(msg, status) {
     const e = new Error(msg);
@@ -2097,7 +2203,8 @@
 
   async function api(path, body, method = "POST") {
     if (!token) { askToken(); throw new Error("Kein Token"); }
-    const opts = { method, headers: { "Authorization": "Bearer " + token } };
+    const used = token;
+    const opts = { method, headers: { "Authorization": "Bearer " + used } };
     if (body instanceof FormData) {
       opts.body = body;   // multipart: Content-Type samt Boundary setzt der Browser
     } else if (body !== undefined) {
@@ -2115,8 +2222,11 @@
     let data = {};
     try { data = await res.json(); } catch { /* leer */ }
     if (res.status === 401) {
-      token = null; store.del(TOKEN_KEY); askToken("Token ungültig. Bitte erneut eingeben.");
-      throw httpError("Token ungültig", 401);
+      // Späte Antwort mit einem Zugang, der schon gewechselt/abgemeldet ist: still verwerfen (keine neue Anmeldung löschen)
+      if (token !== used) throw new Error("Kein Token");
+      token = null; store.del(TOKEN_KEY); $("sys-auth").textContent = "–";
+      askToken(REAUTH);
+      throw httpError(reauthText(), 401);
     }
     if (!res.ok) {
       const msg = data.error || (typeof data.detail === "string" ? data.detail : null) || ("HTTP " + res.status);
@@ -2176,6 +2286,19 @@
     else setNode("system", sys.serverCls === "ok" ? "ONLINE" : "–", sys.serverCls === "ok" ? "Server ok" : "", sys.serverCls === "ok" ? "on" : "");
   }
 
+  // Wer ist angemeldet? (aus /api/status; ältere Server liefern kein auth → „–“)
+  function showAuth(a) {
+    const kind = a && a.kind;
+    if (kind === "session") {
+      lastVia = "login";
+      const name = typeof a.username === "string" ? a.username : "";
+      if (name) authUser = name;
+      $("sys-auth").textContent = name ? "Angemeldet als " + name : "Angemeldet mit Name und Passwort";
+    } else if (kind === "token") {
+      lastVia = "token";
+      $("sys-auth").textContent = "API-Token";
+    } else $("sys-auth").textContent = "–";
+  }
   // Ergebnis: "ok" | "offline" | "auth" | "locked" | "error"; Fehlertext steht danach in statusError.
   let statusError = "";
   async function refreshStatus() {
@@ -2195,6 +2318,7 @@
     if (!token) return "auth";
     try {
       const s = await api("/api/status", undefined, "GET");
+      showAuth(s.auth);
       const l = s.llm || {};
       sys.model = l.model || "";
       $("sys-model").textContent = l.model || "–";
@@ -3105,17 +3229,98 @@
   setInterval(tick, 1000);
 
   // =====================================================================
-  //  Token + Start
+  //  Zugang (Anmelden, API-Token, Abmelden) + Start
   // =====================================================================
   $("token-form").addEventListener("submit", () => {
     const v = $("token-input").value.trim();
     if (!v) return;
     token = v; store.set(TOKEN_KEY, v);
-    showTokenError("");
+    lastVia = "token";
+    showAuthError("");
     init();
   });
+  // Anmelden mit Name + Passwort: der Server gibt einen Sitzungs-Token zurück, nur der wird gespeichert.
+  let loginBusy = false;
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (loginBusy) return;
+    const user = $("login-user").value.trim(), pass = $("login-pass").value;   // Passwort unverändert (nie trimmen)
+    if (!user || !pass) { showAuthError("Benutzername und Passwort eingeben."); focusAuth(); return; }
+    const body = JSON.stringify({ username: user, password: pass });
+    if (new TextEncoder().encode(body).length > 4096) { showAuthError("Name oder Passwort ist zu lang."); return; }
+    const btn = $("login-go");
+    loginBusy = true; btn.setAttribute("aria-busy", "true");
+    showAuthError("");
+    let res = null, data = {};
+    try {
+      res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body, cache: "no-store" });
+      setPill("st-server", "ok", "Server");
+      data = (await res.json().catch(() => null)) || {};
+    } catch {
+      setPill("st-server", "bad", "Server offline");
+    } finally {
+      loginBusy = false; btn.removeAttribute("aria-busy");
+    }
+    if (!res) { showAuthError("Server nicht erreichbar."); return; }
+    if (res.ok && data.ok === true && typeof data.token === "string" && data.token) {
+      token = data.token; store.set(TOKEN_KEY, token);
+      lastVia = "login";
+      authUser = typeof data.username === "string" && data.username ? data.username : user;
+      $("login-pass").value = "";
+      showAuthError("");
+      $("token-dialog").close();
+      init();
+      return;
+    }
+    // Nur Texte vom Server (nie Validierungsdetails – die könnten die Eingabe enthalten)
+    const msg = typeof data.error === "string" && data.error ? data.error : typeof data.detail === "string" ? data.detail : "";
+    if (res.status === 401) {
+      $("login-pass").value = "";
+      showAuthError(msg || "Name oder Passwort falsch.");
+      $("login-pass").focus();
+    } else if (res.status === 429) {
+      const ra = parseInt(res.headers.get("Retry-After") || "", 10);
+      showAuthError(msg || "Zu viele Fehlversuche. Bitte " + (ra > 0 ? ra : 60) + " s warten.");
+    } else if (res.status === 409) {
+      // Am PC ist (inzwischen) keine Anmeldung eingerichtet → der API-Token bleibt der Weg
+      authInfo = { login: false, known: true }; authInfoAt = performance.now();
+      showAuthError(msg || "Am PC ist keine Anmeldung mit Name und Passwort eingerichtet.");
+      setAuthView(authView, false);
+    } else if (res.status === 503) {
+      showAuthError(msg || "Der Server ist gerade beschäftigt – bitte gleich noch einmal.");
+    } else {
+      showAuthError(msg || "Anmeldung fehlgeschlagen (HTTP " + res.status + ").");
+    }
+  });
+  $("to-token").addEventListener("click", () => { authTouched = true; showAuthError(""); setAuthView("token"); });
+  $("to-login").addEventListener("click", () => { authTouched = true; showAuthError(""); setAuthView("login"); });
   $("token-show").addEventListener("change", (e) => { $("token-input").type = e.currentTarget.checked ? "text" : "password"; });
-  $("logout").addEventListener("click", () => { token = null; store.del(TOKEN_KEY); loaded = false; closePanel(); askToken(); });
+  $("login-show").addEventListener("change", (e) => { $("login-pass").type = e.currentTarget.checked ? "text" : "password"; });
+  $("token-dialog").addEventListener("input", () => { authTouched = true; });
+  // Dialog zu (Anmelden, Speichern oder Escape): Geheimnisse nicht im Formular liegen lassen
+  $("token-dialog").addEventListener("close", () => {
+    $("login-pass").value = ""; $("token-input").value = "";
+    hideSecret($("login-pass"), $("login-show")); hideSecret($("token-input"), $("token-show"));
+  });
+  // Abmelden: Sitzung am Server beenden (Fehler egal), dann lokal vergessen und den Zugangs-Dialog zeigen.
+  // Mit dem API-Token beendet der Server nichts – der Browser vergisst ihn nur.
+  $("logout").addEventListener("click", (e) => guarded(e.currentTarget, async () => {
+    const old = token;
+    if (old) {
+      const ac = new AbortController(), timer = setTimeout(() => ac.abort(), 4000);
+      try {
+        await fetch("/api/logout", { method: "POST", headers: { "Authorization": "Bearer " + old }, cache: "no-store", signal: ac.signal });
+      } catch { /* egal: lokal wird trotzdem abgemeldet */ }
+      finally { clearTimeout(timer); }
+    }
+    token = null; store.del(TOKEN_KEY);
+    loaded = false; lastVia = null; authUser = "";
+    $("login-user").value = "";
+    $("sys-auth").textContent = "–";
+    closePanel();
+    await loadAuthInfo();
+    askToken();
+  }));
 
   let loaded = false;
   function loadAll() {
@@ -3150,6 +3355,7 @@
 
   for (const id of ["licht", "klima", "skripte", "pc", "system"]) setNode(id, "–", "lädt …");
   hud.start();
+  loadAuthInfo();   // ohne Token: welcher Zugangs-Dialog? (parallel zum Status, ohne Anmeldung abfragbar)
   init();
   // Status alle 30 s; war der Server beim Start weg oder gesperrt, die Knoten-Daten danach nachladen
   setInterval(async () => {

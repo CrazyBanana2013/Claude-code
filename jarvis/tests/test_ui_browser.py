@@ -2,6 +2,8 @@
 
 Ablauf: Fake-WLED/ESPHome (HTTP-Server im Thread, freier Port) + JARVIS per uvicorn (freier Port,
 Config/Secrets/State in tmp_path), danach tests/web/hud.test.mjs mit Playwright/Chromium.
+Der Server startet ohne Login (Token-Formular); für den Ende-zu-Ende-Test der Anmeldung mit Name + Passwort liegt
+eine secrets.yaml-Variante mit Login bereit (_login_env), die hud.test.mjs kurz eintauscht.
 Wird übersprungen, wenn Node oder Playwright fehlen (wie der wake.html-Test).
 Optional: HUD_SHOTS=<ordner> legt Screenshots der wichtigsten Zustände ab.
 """
@@ -25,11 +27,15 @@ import psutil
 import pytest
 import yaml
 
+from app import auth, login, main
 from app.config import PROJECT_DIR
 from tests.test_wake_launcher import _playwright_module
 
 HUD_TEST = PROJECT_DIR / "tests" / "web" / "hud.test.mjs"
 TOKEN = "hud-browser-test-" + "a1b2c3d4" * 5  # ≥ 32 Zeichen, sonst erzeugt JARVIS einen neuen
+# Anmeldung für den Ende-zu-Ende-Test gegen den echten Server (nur Testwerte; mit Umlaut und Leerzeichen)
+LOGIN_USER = "Pepper"
+LOGIN_PASS = "Mark 42 Rüstung!"
 
 # Wie ein echtes WLED: Index in der Liste = Effekt-ID, Presets aus presets.json
 EFFECTS = ["Solid", "Blink", "Breathe", "Wipe", "Rainbow", "Fire 2012", "Colorloop"]
@@ -199,6 +205,24 @@ def _write_config(tmp_path: Path, port: int, fake_url: str) -> dict[str, str]:
     }
 
 
+def _login_env(tmp_path: Path) -> dict[str, str]:
+    """secrets.yaml-Variante mit eingerichteter Anmeldung für den Ende-zu-Ende-Test + die Texte des Servers.
+
+    Der Server startet OHNE Login (die übrigen Tests brauchen das Token-Formular); hud.test.mjs tauscht die Datei
+    für einen Test aus und stellt sie danach wieder her – der Server liest secrets.yaml bei Änderung neu.
+    Der Hash entsteht mit den echten Parametern (scrypt N=2^17, ca. 0,5 s): Die Anmeldung im Browser rechnet
+    also wirklich.
+    LOGIN_TEXTS: die echten Antworttexte, damit die Mocks in hud.test.mjs nicht davon abweichen.
+    """
+    variant = tmp_path / "secrets-with-login.yaml"
+    shutil.copy(tmp_path / "secrets.yaml", variant)
+    login.write_login(variant, LOGIN_USER, login.hash_password(LOGIN_PASS))
+    texts = {"failed": main.LOGIN_FAILED, "not_set_up": main.LOGIN_NOT_SET_UP, "busy": main.LOGIN_BUSY,
+             "invalid": main.LOGIN_INVALID, "session_ended": auth.SESSION_ENDED}
+    return {"JARVIS_SECRETS_FILE": str(tmp_path / "secrets.yaml"), "SECRETS_WITH_LOGIN": str(variant),
+            "E2E_USER": LOGIN_USER, "E2E_PASS": LOGIN_PASS, "LOGIN_TEXTS": json.dumps(texts)}
+
+
 def _wait_healthy(base: str, proc: subprocess.Popen, log_path: Path) -> None:
     deadline = time.time() + 20
     while True:
@@ -258,7 +282,7 @@ def test_hud_in_browser(tmp_path):
             )
         _wait_healthy(base, proc, log_path)
         node_env = {**os.environ, "PLAYWRIGHT_MODULE": module, "JARVIS_URL": base, "JARVIS_TOKEN": TOKEN,
-                    "FAKE_URL": fake_url}
+                    "FAKE_URL": fake_url, **_login_env(tmp_path)}
         run = subprocess.run([node, str(HUD_TEST)], capture_output=True, text=True, encoding="utf-8",
                              errors="replace", env=node_env, timeout=900)
         server_log = log_path.read_text(encoding="utf-8", errors="replace")
@@ -267,6 +291,7 @@ def test_hud_in_browser(tmp_path):
         assert "Traceback" not in server_log, server_log
         # Der Test darf nie eine Bestätigung an den Server schicken (auf Windows = echtes Herunterfahren)
         assert "/api/confirm" not in server_log, server_log
+        assert LOGIN_PASS not in server_log  # das Passwort landet nie im Server-Log
     finally:
         if proc is not None:
             _stop_process_tree(proc)

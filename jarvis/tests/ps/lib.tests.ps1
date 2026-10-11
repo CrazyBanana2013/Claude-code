@@ -437,6 +437,8 @@ Invoke-Test 'Wizard-Aufrufe (Vertrag setup_wizard)' {
     Assert-Equal @('-m', 'app.setup_wizard', 'configure', '--config', 'c.yaml', '--example', 'e.yaml', '--non-interactive') `
         @(Get-JarvisWizardArguments -Subcommand 'configure' -Arguments @('--config', 'c.yaml', '--example', 'e.yaml', '--non-interactive')) 'configure'
     Assert-Equal @('-m', 'app.setup_wizard', 'token', '--secrets', 's.yaml') @(Get-JarvisWizardArguments -Subcommand 'token' -Arguments @('--secrets', 's.yaml')) 'token'
+    Assert-Equal @('-m', 'app.setup_wizard', 'login', '--secrets', 's.yaml') @(Get-JarvisWizardArguments -Subcommand 'login' -Arguments @('--secrets', 's.yaml')) 'login'
+    Assert-Equal '.venv\Scripts\python.exe -m app.setup_wizard login --secrets secrets.yaml' (Get-JarvisLoginCommand) 'Befehl fuer die Anmeldung (wie in app/main.py)'
     if (-not $python3) { return }
     # info: JSON-Zeile wird gelesen, auch wenn davor andere Ausgaben stehen.
     $t = New-TestDir 't'
@@ -448,6 +450,11 @@ Invoke-Test 'Wizard-Aufrufe (Vertrag setup_wizard)' {
     Assert-Equal ('llm.model ist noch TODO ' + [char]0x2192) @($info.warnings)[0] 'Warnung mit Unicode'
     [void](Set-TestFile $t 'app/setup_wizard.py' "import sys`nprint('config.yaml fehlt', file=sys.stderr)`nsys.exit(2)`n")
     Assert-True ($null -eq (Get-JarvisServerInfo -Python $python3.Path -Target $t)) 'Fehler -> $null'
+    # info bekommt auch den Pfad der secrets.yaml (fuer login_username in der Zusammenfassung).
+    [void](Set-TestFile $t 'app/setup_wizard.py' "import json, sys`nprint(json.dumps({'argv': sys.argv[1:], 'login_username': 'Max.M'}))`n")
+    $info = Get-JarvisServerInfo -Python $python3.Path -Target $t
+    Assert-Equal @('info', '--config', (Join-Path $t 'config.yaml'), '--secrets', (Join-Path $t 'secrets.yaml')) @($info.argv) 'info-Argumente'
+    Assert-Equal 'Max.M' $info.login_username 'login_username'
 }
 
 # --- Spracheingabe (Zusatzpaket "voice" + Whisper-Modell, nur nach Zustimmung) ---------------

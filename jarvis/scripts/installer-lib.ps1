@@ -1697,11 +1697,18 @@ function Test-JarvisConfigHasSection {
     return [regex]::IsMatch($text, ('(?m)^' + [regex]::Escape($Name) + '\s*:'))
 }
 
+function Get-JarvisLoginCommand {
+    # Befehl (im Installationsordner), mit dem sich die Anmeldung mit Name und Passwort einrichten laesst.
+    return '.venv\Scripts\python.exe -m app.setup_wizard login --secrets secrets.yaml'
+}
+
 function Get-JarvisServerInfo {
-    # {"bind","port","local_url","warnings",...} aus "setup_wizard info" (Felder siehe app/setup_wizard.py); $null bei Fehler.
+    # {"bind","port","local_url","warnings",...,"login_username"} aus "setup_wizard info" (Felder siehe
+    # app/setup_wizard.py; login_username nur der Name, nie Passwort oder Hash); $null bei Fehler.
     param([string]$Python, [string]$Target)
     $config = Join-Path $Target 'config.yaml'
-    $argList = Get-JarvisWizardArguments -Subcommand 'info' -Arguments @('--config', $config)
+    $secrets = Join-Path $Target 'secrets.yaml'
+    $argList = Get-JarvisWizardArguments -Subcommand 'info' -Arguments @('--config', $config, '--secrets', $secrets)
     $r = Invoke-JarvisCapture -FilePath $Python -ArgumentList $argList -WorkingDirectory $Target -TimeoutSec 120
     if ($r.ExitCode -ne 0) {
         if ($r.ErrorText) { Write-JarvisWarn ($r.ErrorText.Trim()) }

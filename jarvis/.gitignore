@@ -5,6 +5,8 @@ state/
 # Sicherung und Zwischendateien des Einrichtungsassistenten (python -m app.setup_wizard)
 config.yaml.bak
 .config.yaml.*.tmp
+# Zwischendatei beim atomaren Schreiben von secrets.yaml (bleibt nur nach einem Absturz liegen)
+.secrets.yaml.*.tmp
 
 # Release-Pakete (python scripts/build_installer.py)
 dist/

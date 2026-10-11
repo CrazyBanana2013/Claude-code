@@ -13,7 +13,10 @@ PROTECTED = [
     ("POST", "/api/tools/led_status"),
     ("POST", "/api/confirm/abc"),
     ("POST", "/api/chat"),
+    ("POST", "/api/logout"),
 ]
+# Ohne Token erreichbar (NetGuard gilt trotzdem): Gesundheit, ob ein Login eingerichtet ist, und die Anmeldung.
+PUBLIC_API = {"/api/health", "/api/auth/info", "/api/login"}
 
 
 async def test_health_without_token(factory):
@@ -185,7 +188,7 @@ def test_token_created_once(tmp_path):
 
 
 async def test_every_api_route_except_health_needs_token(factory):
-    """Auch künftige Routen (z. B. /api/voice/*): alles unter /api/ außer /api/health verlangt den Token."""
+    """Auch künftige Routen (z. B. /api/voice/*): alles unter /api/ außer PUBLIC_API verlangt den Token."""
     from fastapi.routing import APIRoute
 
     def walk(routes):  # FastAPI legt eingebundene Router als eigene Knoten ab (original_router)
@@ -199,10 +202,33 @@ async def test_every_api_route_except_health_needs_token(factory):
     routes = [(m, r.path) for r in walk(app.routes) if r.path.startswith("/api/") for m in sorted(r.methods)]
     paths = {p for _m, p in routes}
     assert {"/api/voice/status", "/api/voice/speak", "/api/voice/stop", "/api/voice/stt"} <= paths
+    assert {"/api/logout"} | PUBLIC_API <= paths
     async with client_for(app) as c:
         for method, path in routes:
-            if path == "/api/health":
+            if path in PUBLIC_API:
                 continue
             r = await c.request(method, path.replace("{name}", "led_status").replace("{confirm_id}", "abc"),
                                 json={"message": "hi", "text": "hi"})
             assert r.status_code in (401, 429), (method, path, r.status_code)
+        # Die öffentlichen Routen antworten ohne Token (hier ist kein Login eingerichtet → 409, nicht 401).
+        assert (await c.get("/api/health")).status_code == 200
+        r = await c.get("/api/auth/info")
+        assert r.status_code == 200 and r.json() == {"login": False}
+        r = await c.post("/api/login", json={"username": "tony", "password": "geheim-123"})
+        assert r.status_code == 409 and r.json()["ok"] is False
+
+
+@pytest.mark.parametrize("ip", ["8.8.8.8", "2001:db8::1"])
+async def test_public_api_routes_still_behind_netguard(factory, ip):
+    app, _ = factory()
+    async with client_for(app, ip=ip) as c:
+        assert (await c.get("/api/auth/info")).status_code == 403
+        assert (await c.post("/api/login", json={"username": "tony", "password": "geheim-123"})).status_code == 403
+
+
+async def test_status_reports_master_token_auth(factory):
+    app, token = factory()
+    async with client_for(app, token=token) as c:
+        r = await c.get("/api/status")
+    assert r.status_code == 200
+    assert r.json()["auth"] == {"kind": "token", "username": None}

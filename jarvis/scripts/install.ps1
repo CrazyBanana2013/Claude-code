@@ -114,11 +114,28 @@ function Write-InstallSummary {
     }
     Write-Host ('Handy-Launcher:    {0}  (aufs Handy kopieren, README, Abschnitt 8 "Handy-Launcher")' -f (Join-Path (Join-Path $script:Target 'launcher') 'wake.html'))
     $secretsPath = Join-Path $script:Target 'secrets.yaml'
+    $loginName = $null
+    if ($Info -and $Info.login_username) { $loginName = [string]$Info.login_username }
     if ($TokenCreated) {
         Write-Host ('API-Token:         neu erzeugt und oben in Schritt 6 angezeigt; steht auch in {0} (api_token).' -f $secretsPath)
-        Write-Host '                   Beim ersten Oeffnen der Oberflaeche (PC und Handy) eingeben.'
+        if ($loginName) {
+            Write-Host '                   Reserve (und fuer Skripte) - in der Oberflaeche reichen Name und Passwort.'
+        } else {
+            Write-Host '                   Beim ersten Oeffnen der Oberflaeche (PC und Handy) eingeben.'
+        }
     } else {
         Write-Host ('API-Token:         unveraendert, steht in {0} (Eintrag api_token).' -f $secretsPath)
+    }
+    if ($Info) {
+        if ($loginName) {
+            Write-Host ('Anmeldung:         Name {0} (Passwort wie eingegeben)' -f $loginName)
+            Write-Host '                   In der Oberflaeche (PC und Handy) mit Name und Passwort anmelden. Passwort vergessen'
+            Write-Host '                   oder aendern: Install.cmd erneut starten (Schritt 6) - oder mit dem API-Token anmelden.'
+        } else {
+            Write-Host 'Anmeldung:         aus (nur API-Token)'
+            Write-Host '                   Name und Passwort statt Token: Install.cmd erneut starten (Schritt 6) oder im Ordner'
+            Write-Host ('                   {0}: {1}' -f $script:Target, (Get-JarvisLoginCommand))
+        }
     }
     Write-Host ('Einstellungen:     {0} - aendern mit Install.cmd (erneut, "Konfiguration anpassen" = j) oder Notepad;' -f (Join-Path $script:Target 'config.yaml'))
     Write-Host '                   nach Aenderungen per Notepad JARVIS neu starten (Startmenue: beenden, dann starten).'
@@ -404,13 +421,26 @@ try {
     }
 
     # 6 ----------------------------------------------------------------------------------
-    Write-JarvisStep 6 $TotalSteps 'API-Token (secrets.yaml)'
+    Write-JarvisStep 6 $TotalSteps 'API-Token und Anmeldung (secrets.yaml)'
     $tokenCreated = -not [System.IO.File]::Exists($secretsPath)
     $rc = Invoke-JarvisWizard -Python $python -Target $script:Target -Subcommand 'token' -Arguments @('--secrets', $secretsPath)
     if ($rc -ne 0) { throw ('Der API-Token konnte nicht angelegt werden (Exitcode {0}).' -f $rc) }
     $tokenCreated = $tokenCreated -and [System.IO.File]::Exists($secretsPath)
+    # Anmeldung mit Name und Passwort: fragt der Assistent selbst (Passwort verdeckt, nie auf der Befehlszeile).
+    if ($Yes) {
+        Write-JarvisInfo 'Anmeldung mit Name und Passwort: mit -Yes keine Rueckfrage - bleibt, wie sie ist.'
+    } else {
+        $rc = Invoke-JarvisWizard -Python $python -Target $script:Target -Subcommand 'login' -Arguments @('--secrets', $secretsPath)
+        if ($rc -eq 1) {
+            Write-JarvisInfo 'Anmeldung nicht geaendert (abgebrochen) - secrets.yaml bleibt, wie sie war.'
+        } elseif ($rc -ne 0) {
+            Write-JarvisWarn ('Die Anmeldung konnte nicht gespeichert werden (Exitcode {0}, Meldung oben). JARVIS laeuft trotzdem; anmelden dann mit dem API-Token.' -f $rc)
+        }
+    }
     if ($onWindows -and $outsideProfile -and $targetExisted -and [System.IO.File]::Exists($secretsPath)) {
-        # Vorhandener Ordner ausserhalb des Profils: wenigstens den Token nur fuer dich lesbar machen.
+        # Vorhandener Ordner ausserhalb des Profils: wenigstens secrets.yaml (Token, Passwort-Hash) nur fuer dich
+        # lesbar machen. Erst nach der Anmeldung: Der Assistent ersetzt die Datei beim Speichern (neue Datei mit
+        # den Rechten des Ordners).
         try { [void](Set-JarvisOwnerOnlyAcl -Path $secretsPath) } catch {
             Write-JarvisWarn ('Rechte von secrets.yaml konnten nicht eingeschraenkt werden: ' + (Get-JarvisErrorMessage $_))
         }

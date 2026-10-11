@@ -3,7 +3,9 @@
 Strg+C hält die laufende PowerShell-Pipeline an: catch-Blöcke und das abschließende "exit" laufen
 dann nicht mehr, nur finally. Die Skripte müssen trotzdem einen Hinweis zeigen und mit Exitcode 1
 ("vom Benutzer abgebrochen") enden – früher war es still Exitcode 0.
-Braucht pwsh (JARVIS_PWSH oder PATH); der Installer-Test zusätzlich uv mit gefülltem Cache.
+Außerdem die Anmeldung (Schritt 6) im echten Terminal: PowerShell und der Einrichtungsassistent teilen sich
+das Terminal wie unter Windows das Konsolenfenster; das Passwort liest getpass, ohne es anzuzeigen.
+Braucht pwsh (JARVIS_PWSH oder PATH); die Installer-Tests zusätzlich uv mit gefülltem Cache.
 """
 
 from __future__ import annotations
@@ -12,6 +14,7 @@ import json
 import os
 import select
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -65,6 +68,11 @@ class Terminal:
                 return True
             self._pump(0.3)
         return text.encode("utf-8") in self.output
+
+    def send_keys(self, text: str) -> None:
+        # Wie ctrl_c kurz weiterlesen: Die Frage steht schon da, gelesen wird evtl. erst danach.
+        self._pump(0.5)
+        os.write(self.fd, text.encode("utf-8"))
 
     def ctrl_c(self) -> None:
         # Kurz weiterlesen, bevor Strg+C kommt: Die Frage steht schon da, aber PowerShell schaltet das
@@ -148,3 +156,75 @@ def test_ctrl_c_in_setup_wizard(tmp_path: Path) -> None:
     assert "Abgebrochen – config.yaml wurde nicht verändert." in term.text  # Meldung des Assistenten
     assert "Abgebrochen (Strg+C) - Install.cmd einfach erneut starten" in term.text  # Meldung des Installers
     assert not (target / "config.yaml").exists()
+
+
+@pytest.mark.slow
+def test_login_in_installer_terminal(tmp_path: Path) -> None:
+    """Schritt 6 im echten Terminal: Name sichtbar, Passwort nie; Strg+C beim Passwort ändert nichts."""
+    pwsh = _pwsh()
+    if not pwsh:
+        pytest.skip("pwsh nicht gefunden (JARVIS_PWSH setzen)")
+    if not shutil.which("uv"):
+        pytest.skip("uv nicht im PATH")
+    import yaml
+
+    from app.login import read_login, verify_password
+
+    target = tmp_path / "JARVIS"
+    args = [pwsh, "-NoProfile", "-File", str(PROJECT_DIR / "scripts" / "install.ps1"), "-Target", str(target),
+            "-NoStart", "-NoAutostart", "-NoShortcuts", "-AllowNonWindows"]
+    prep = subprocess.run([*args, "-Yes"], env=_env(), cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace", timeout=600)
+    if prep.returncode != 0:
+        if "uv sync ist fehlgeschlagen" in prep.stdout + prep.stderr:
+            pytest.skip("Python-Umgebung nicht offline einrichtbar (uv-Cache leer?)")
+        raise AssertionError(prep.stdout + prep.stderr)
+    secrets = target / "secrets.yaml"
+    token = yaml.safe_load(secrets.read_text(encoding="utf-8"))["api_token"]
+    password = "Terminal Passwort 77"
+
+    term = Terminal(args, _env(), tmp_path)
+    try:
+        assert term.wait_for("Konfiguration jetzt anpassen?", 300), term.text
+        term.send_keys("n\r")
+        assert term.wait_for("Benutzername (Enter", 120), term.text
+        term.send_keys("Terminal.Nutzer\r")
+        assert term.wait_for("Passwort (wird nicht angezeigt)", 60), term.text
+        term.send_keys(password + "\r")
+        assert term.wait_for("Passwort wiederholen", 60), term.text
+        term.send_keys(password + "\r")
+        code = term.finish(120)
+    finally:
+        try:
+            os.kill(term.pid, 9)
+            os.waitpid(term.pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    assert code == 0, term.text
+    assert "Terminal.Nutzer" in term.text and password not in term.text, "Name sichtbar, Passwort nie"
+    assert "Anmeldung:         Name Terminal.Nutzer (Passwort wie eingegeben)" in term.text
+    login = read_login(secrets)
+    assert login["username"] == "Terminal.Nutzer" and verify_password(password, login["password_hash"])
+    assert yaml.safe_load(secrets.read_text(encoding="utf-8"))["api_token"] == token
+    before = secrets.read_bytes()
+
+    # Strg+C beim neuen Passwort: Installer hält an (Exitcode 1), secrets.yaml bleibt.
+    term = Terminal(args, _env(), tmp_path)
+    try:
+        assert term.wait_for("Konfiguration jetzt anpassen?", 300), term.text
+        term.send_keys("n\r")
+        assert term.wait_for("Benutzername [Terminal.Nutzer]", 120), term.text
+        term.send_keys("\r")
+        assert term.wait_for("Neues Passwort (Enter = bisheriges behalten)", 60), term.text
+        term.ctrl_c()
+        code = term.finish()
+    finally:
+        try:
+            os.kill(term.pid, 9)
+            os.waitpid(term.pid, 0)
+        except (ProcessLookupError, ChildProcessError):
+            pass
+    assert code == 1, term.text
+    assert "Abgebrochen – secrets.yaml wurde nicht verändert." in term.text
+    assert "Abgebrochen (Strg+C) - Install.cmd einfach erneut starten" in term.text
+    assert secrets.read_bytes() == before

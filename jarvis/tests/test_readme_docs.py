@@ -68,3 +68,48 @@ def test_mic_discard_and_vision_off_are_documented():
     assert "„Verwerfen“" in section(11) and "Hintergrund" in section(11)
     assert "Ausschalten" in section(10) and "`aus`" in section(10)
     assert "`aus` ab" in section(1)
+
+
+def test_login_section_matches_the_code():
+    """Abschnitt 4 beschreibt die Anmeldung mit Name + Passwort mit den Werten aus app/login.py."""
+    from app import auth, login, main, setup_wizard
+
+    s4 = " ".join(section(4).split())
+    assert setup_wizard.LOGIN_COMMAND in s4 and "--remove" in s4
+    assert 'cd "$env:LOCALAPPDATA\\JARVIS"' in s4 and "Install.cmd" in s4 and "Schritt 6" in s4
+    assert f"{login.SESSION_DAYS} Tage ab der letzten Nutzung" in s4
+    assert f"Höchstens {login.MAX_SESSIONS} Sitzungen" in s4
+    assert f"Mehr als {login.GLOBAL_MAX_FAILURES} falsche Anmeldungen in {login.GLOBAL_WINDOW // 60} Minuten" in s4
+    assert f"Nach {auth.MAX_FAILURES} Fehlversuchen" in s4 and f"{auth.LOCKOUT_SECONDS} s gesperrt" in s4
+    assert f"Name 1 bis {login.USERNAME_MAX} Zeichen" in s4
+    assert f"Passwort {login.PASSWORD_MIN} bis {login.PASSWORD_MAX} Zeichen" in s4
+    assert "alle Sitzungen enden sofort" in s4 and "Abmelden" in s4 and "Passwort vergessen?" in s4
+    assert "Mit API-Token anmelden" in s4 and main.LOGIN_FAILED in s4
+    assert "unverschlüsselt" in s4 and "tailscale serve" in s4 and "Keine Cookies" in s4
+    assert "sessions.json" in s4 and "SHA-256" in s4
+    # Installer-Schritt und Sicherheit
+    assert "-Yes` fragt er nichts" in " ".join(section(1).split())
+    assert "/api/login" in README and "scrypt" in README
+
+
+def test_login_troubleshooting_rows_quote_the_server():
+    from app import auth, main
+
+    assert "(401)" in troubleshooting_row(main.LOGIN_FAILED)
+    assert "(401)" in troubleshooting_row(auth.SESSION_ENDED)
+    assert "(409)" in troubleshooting_row(main.LOGIN_NOT_SET_UP.split(". ")[0])
+    assert "(503)" in troubleshooting_row(main.LOGIN_BUSY)
+    assert "(429)" in troubleshooting_row("Zu viele fehlgeschlagene Anmeldungen – Anmelden ist für etwa")
+    assert "Passwörter" in troubleshooting_row("HTTP 429")
+
+
+def test_login_setup_command_is_the_same_everywhere():
+    """Server (409), Assistent, Installer, Oberfläche und README nennen denselben Befehl."""
+    from app import main, setup_wizard
+
+    command = setup_wizard.LOGIN_COMMAND
+    assert command in main.LOGIN_NOT_SET_UP
+    assert command in (PROJECT_DIR / "web" / "index.html").read_text(encoding="utf-8")
+    lib = (PROJECT_DIR / "scripts" / "installer-lib.ps1").read_text(encoding="utf-8")
+    assert f"return '{command}'" in lib
+    assert command in README

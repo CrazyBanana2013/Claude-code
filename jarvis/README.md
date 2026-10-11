@@ -28,7 +28,7 @@ der Mikrofon-Knopf erkennt Sprache lokal mit Whisper ([Abschnitt 11](#11-stimme-
 - [1. Installation](#1-installation)
 - [2. Konfiguration](#2-konfiguration-configyaml)
 - [3. Modell auswählen](#3-modell-auswählen)
-- [4. Erster Start und Token](#4-erster-start-und-token)
+- [4. Erster Start, Anmeldung und Token](#4-erster-start-anmeldung-und-token)
 - [5. Windows-Firewall](#5-windows-firewall)
 - [6. Tailscale](#6-tailscale-auf-pc-und-handy)
 - [7. Autostart](#7-autostart)
@@ -47,13 +47,14 @@ der Mikrofon-Knopf erkennt Sprache lokal mit Whisper ([Abschnitt 11](#11-stimme-
 
 | Pfad | Zweck |
 |---|---|
-| `app/main.py` | FastAPI-App: Routen `/`, `/api/health`, `/api/status`, `/api/tools`, `/api/tools/{name}`, `/api/confirm/{id}`, `/api/chat`, `/api/voice/status`, `/api/voice/speak`, `/api/voice/stop`, `/api/voice/stt` |
+| `app/main.py` | FastAPI-App: Routen `/`, `/api/health`, `/api/auth/info`, `/api/login`, `/api/logout`, `/api/status`, `/api/tools`, `/api/tools/{name}`, `/api/confirm/{id}`, `/api/chat`, `/api/voice/status`, `/api/voice/speak`, `/api/voice/stop`, `/api/voice/stt` |
 | `Install.cmd`, `Uninstall.cmd` | Installer und Deinstallation per Doppelklick (rufen `scripts\install.ps1` bzw. `scripts\uninstall.ps1` auf) |
 | `app/__main__.py` | `python -m app` – startet mit Host/Port aus `config.yaml`; solange der Server läuft, steht seine PID in `state/server.pid` |
-| `app/setup_wizard.py` | Einrichtungsassistent (`configure`, `token`, `info`), vom Installer aufgerufen |
+| `app/setup_wizard.py` | Einrichtungsassistent (`configure`, `token`, `login`, `info`), vom Installer aufgerufen |
 | `app/ollama_models.py` | Liest die installierten Ollama-Modelle und ihre Fähigkeiten (`tools`, `vision`) – nur lesend |
 | `app/config.py` | Laden und Prüfen von `config.yaml` |
-| `app/auth.py` | API-Token, Sperre nach Fehlversuchen |
+| `app/auth.py` | API-Token, Sperre nach Fehlversuchen, Lesen/Schreiben von `secrets.yaml` |
+| `app/login.py` | Anmeldung mit Benutzername + Passwort (scrypt-Hash in `secrets.yaml`), Sitzungen in `state/sessions.json` |
 | `app/netguard.py` | IP-Filter (nur LAN/Tailscale) |
 | `app/tools/` | Tools: `pc.py`, `led.py`, `sensors.py`, `scripts.py`, `desktop.py` (feste PC-Aktionen), `screen.py` (Bildschirm beschreiben), `registry.py` |
 | `app/voice/` | Stimme: `tts.py` (Windows-Sprachausgabe), `stt.py` (Whisper-Spracheingabe, auch `python -m app.voice.stt --download/--check`) |
@@ -121,6 +122,12 @@ Der Installer richtet JARVIS **pro Benutzer** ein, ganz ohne Adminrechte.
   (Stimme, Sprechtempo, erlaubte Domains, Bildgröße …), bleiben, wie sie sind. **Strg+C** bricht ab:
   `config.yaml` bleibt unverändert, Windows fragt danach „Batchvorgang abbrechen (J/N)?“ – mit J bestätigen
   und `Install.cmd` später einfach erneut starten.
+- **Anmeldung mit Benutzername und Passwort** (Schritt 6, direkt nach dem API-Token) – damit du am Handy nicht
+  den 43 Zeichen langen Token abtippen musst. „Benutzername (Enter = überspringen)“: 1 bis 32 Zeichen aus
+  `A-Z a-z 0-9 . _ -`; Enter lässt die Anmeldung weg (dann wie bisher nur mit dem Token). Danach das Passwort
+  zweimal (8 bis 256 Zeichen, wird nicht angezeigt). Bei einem Update behält Enter den bisherigen Namen bzw. das
+  bisherige Passwort. Mit `-Yes` fragt er nichts und lässt die Anmeldung, wie sie ist. Details, Ändern und
+  Entfernen: [Abschnitt 4](#4-erster-start-anmeldung-und-token).
 - **Spracheingabe** (Schritt 7, nur wenn sie im Assistenten eingeschaltet wurde): „Zusatzpaket für die
   Spracheingabe jetzt installieren?“ (faster-whisper, ca. 90 MB von pypi.org, Versionen und Prüfsummen fest)
   und „Whisper-Modell … jetzt herunterladen?“ (einmalig von Hugging Face, `small` ca. 500 MB) – Vorgabe
@@ -140,7 +147,8 @@ Block-Regeln an; wie du sie entfernst, steht in [Abschnitt 5](#5-windows-firewal
 Am Ende stehen da: die Adressen für PC, Heimnetz und Tailscale, die noch offenen TODO-Werte und
 die Firewall-Befehle für [Abschnitt 5](#5-windows-firewall). Der **API-Token** wird bei der ersten
 Installation in Schritt 6 einmal angezeigt (die Zusammenfassung sagt, ob er neu ist) und steht
-immer in `secrets.yaml`. Danach läuft JARVIS schon. Klappt der Start nicht (z. B. Port belegt), steht
+immer in `secrets.yaml`. Die Zeile „Anmeldung:“ zeigt den eingerichteten Benutzernamen (nie das Passwort) bzw.
+„aus (nur API-Token)“ samt dem Befehl zum Einrichten. Danach läuft JARVIS schon. Klappt der Start nicht (z. B. Port belegt), steht
 „installiert, aber nicht gestartet“ da, mit den letzten Zeilen aus dem Log und einem Hinweis.
 
 **Was er am System ändert:**
@@ -358,13 +366,14 @@ Ein eigenes Vision-Modell wird nur geladen, wenn du den Bildschirm beschreiben l
 wieder freigegeben. Den Namen trägst du im Assistenten ein (Schritt 6, er zeigt nur passende Modelle) oder
 von Hand. Gezogen wird das Modell nur von dir selbst (`ollama pull <name>`).
 
-## 4. Erster Start und Token
+## 4. Erster Start, Anmeldung und Token
 
 **Mit dem Installer** läuft JARVIS schon; Starten und Beenden geht über das Startmenü („JARVIS
 starten“ meldet, ob es geklappt hat, und öffnet die Oberfläche). Den API-Token hat der Installer bei
 der ersten Installation in Schritt 6 einmal angezeigt; er steht außerdem in
 `%LOCALAPPDATA%\JARVIS\secrets.yaml` (Eintrag `api_token`). Neuer Token: `secrets.yaml` löschen und
-`Install.cmd` erneut starten.
+`Install.cmd` erneut starten (dabei geht auch die Anmeldung mit Name und Passwort verloren – Schritt 6 fragt
+gleich wieder danach).
 
 **Nur ohne Installer** (Repo-Ordner):
 
@@ -375,12 +384,76 @@ powershell -ExecutionPolicy Bypass -File scripts\start.ps1
 Dann erzeugt JARVIS beim ersten Start einen API-Token, speichert ihn in `secrets.yaml` und zeigt ihn
 **einmal** in der Konsole an. Neuer Token: `secrets.yaml` löschen und JARVIS neu starten.
 
-Den Token gibst du beim ersten Öffnen der Oberfläche ein (am PC und auf dem Handy je einmal); der
-Browser merkt ihn sich (localStorage). Vergessen? Er steht in `secrets.yaml`. Tipp fürs Handy: Den
-Token am PC aus `secrets.yaml` kopieren und z. B. über eine Notiz-App oder einen Messenger an dich
-selbst schicken, statt die 43 Zeichen abzutippen.
-
 Oberfläche: `http://localhost:8765` am PC, vom Handy `http://<Tailscale-IP des PCs>:8765`.
+
+### Anmelden: Name und Passwort oder API-Token
+
+Beim ersten Öffnen fragt die Oberfläche nach dem Zugang (am PC und auf jedem Handy/Browser je einmal). Zwei Wege,
+beide funktionieren nebeneinander:
+
+- **Benutzername und Passwort** – wenn am PC eingerichtet (Installer Schritt 6). Die Oberfläche zeigt dann
+  „Anmelden“; der Passwortmanager des Browsers kann beides speichern. Beim Namen ist Groß-/Kleinschreibung egal,
+  beim Passwort nicht. Kein Online-Konto, keine Cloud: Name und ein scrypt-Hash des Passworts stehen nur in
+  `secrets.yaml` auf dem PC (Eintrag `login`), das Passwort selbst wird nirgends gespeichert.
+- **API-Token** – „Mit API-Token anmelden“ unter dem Formular (ohne eingerichtete Anmeldung erscheint gleich das
+  Token-Feld, mit einem Hinweis, wie man Name und Passwort einrichtet). Der Token funktioniert immer weiter: als
+  Reserve, wenn das Passwort vergessen ist, und für eigene Skripte (`Authorization: Bearer <token>`). Tipp fürs
+  Handy ohne Anmeldung per Name: den Token am PC aus `secrets.yaml` kopieren und über eine Notiz-App oder einen
+  Messenger an dich selbst schicken, statt die 43 Zeichen abzutippen.
+
+**Einrichten, ändern, entfernen** (am PC, gilt sofort – auch bei laufendem JARVIS):
+
+- Einrichten oder ändern: `Install.cmd` erneut starten (im entpackten Paket oder im Installationsordner) –
+  Schritt 6 fragt nach Name und Passwort; Enter behält den bisherigen Namen bzw. das bisherige Passwort. Oder
+  direkt in PowerShell:
+
+  ```powershell
+  cd "$env:LOCALAPPDATA\JARVIS"
+  .venv\Scripts\python.exe -m app.setup_wizard login --secrets secrets.yaml
+  ```
+
+- Entfernen (danach nur noch der API-Token): derselbe Befehl mit `--remove` am Ende.
+- **Passwort vergessen?** Einfach ein neues setzen wie beim Ändern – das alte braucht man dafür nicht. Oder in
+  der Oberfläche „Mit API-Token anmelden“.
+- Regeln: Name 1 bis 32 Zeichen aus `A-Z a-z 0-9 . _ -`; Passwort 8 bis 256 Zeichen, alle Zeichen erlaubt (auch
+  Leerzeichen und Umlaute, nichts wird abgeschnitten). Nimm ein **eigenes** Passwort, das du sonst nirgends
+  benutzt, gern lang (z. B. vier zufällige Wörter): Jedes Gerät im Heimnetz kann das Anmeldeformular erreichen.
+  JARVIS bremst Rateversuche stark (siehe unten), ein sehr häufiges Passwort ist trotzdem schnell erraten.
+- Liegt die Installation **außerhalb deines Benutzerprofils** (`-Target …`), danach `Install.cmd` noch einmal
+  laufen lassen (oder gleich so ändern): Der Befehl ersetzt `secrets.yaml` durch eine neue Datei mit den Rechten
+  des Ordners, erst der Installer schränkt sie wieder auf dich ein. Für `%LOCALAPPDATA%\JARVIS` egal.
+
+**Angemeldet bleiben, abmelden:**
+
+- Nach dem Anmelden merkt sich der Browser eine **Sitzung** (einen zufälligen Sitzungs-Token, nie das Passwort).
+  Sie gilt **90 Tage ab der letzten Nutzung** – wer JARVIS regelmäßig öffnet, bleibt angemeldet. Höchstens 20
+  Sitzungen gleichzeitig; kommt eine 21. dazu, endet die am längsten unbenutzte.
+- **Abmelden:** System-Knoten → „Abmelden“ beendet die Sitzung dieses Browsers am Server. Darüber steht unter
+  „Zugang“, wie du angemeldet bist („Angemeldet als <Name>“ oder „API-Token“). Mit dem API-Token angemeldet,
+  vergisst der Browser beim Abmelden nur den Token.
+- **Passwort oder Name geändert, Anmeldung entfernt → alle Sitzungen enden sofort.** Jedes Gerät zeigt bei der
+  nächsten Aktion wieder den Anmelde-Dialog („Bitte erneut anmelden.“) – so sperrst du z. B. ein verlorenes Handy aus (ein Handy, das mit dem
+  API-Token angemeldet ist, sperrst du nur mit einem neuen Token aus).
+- Für den Browser ist jede Adresse eine eigene Seite: Über `https://…ts.net` ([Abschnitt 12](#12-spracheingabe-am-handy-tailscale-https))
+  meldest du dich dort noch einmal an.
+- Die Sitzungen stehen in `state\sessions.json`, nur als SHA-256-Prüfwerte – der Sitzungs-Token selbst steht
+  nirgends auf der Platte.
+
+**Schutz gegen Raten:**
+
+- Falsche Anmeldungen zählen in dieselbe Sperre wie falsche Tokens: Nach 5 Fehlversuchen von einer Adresse ist
+  diese Adresse 60 s gesperrt (429) – auch für den richtigen Token und das richtige Passwort.
+- Zusätzlich, egal von welchen Geräten: Mehr als 20 falsche Anmeldungen in 15 Minuten sperren das
+  Anmeldeformular (höchstens 15 Minuten). API-Token und bestehende Sitzungen funktionieren weiter.
+- Unbekannter Name und falsches Passwort sehen gleich aus: dieselbe Meldung „Name oder Passwort falsch.“ und
+  dieselbe Rechenzeit (ca. 0,5 s pro Versuch, scrypt).
+- Keine Cookies: Der Sitzungs-Token geht wie der API-Token nur im `Authorization`-Header mit – eine fremde
+  Webseite kann damit nichts in deinem Namen auslösen.
+
+**Unverschlüsselt im Heimnetz:** Über `http://` gehen das Passwort (beim Anmelden) und der Sitzungs-Token genauso
+unverschlüsselt durchs WLAN wie der API-Token. Über Tailscale ist die Verbindung verschlüsselt (WireGuard-Tunnel);
+mit `tailscale serve` ([Abschnitt 12](#12-spracheingabe-am-handy-tailscale-https)) ist es auch im Browser HTTPS.
+Wer im Heim-WLAN mitlesen kann, könnte beides abgreifen – deshalb ein eigenes Passwort, nicht dein Haupt-Passwort.
 
 ## 5. Windows-Firewall
 
@@ -670,8 +743,8 @@ Das richtest du **selbst** ein (der Installer ändert an Tailscale nichts):
    ist, und macht dann selbst weiter – sonst ihn danach einfach erneut ausführen. Am Ende steht da
    „Available within your tailnet:“ mit der Adresse, z. B. `https://<pc-name>.<tailnet>.ts.net/`.
    `--bg` = läuft im Hintergrund weiter, auch wenn das Fenster zu ist.
-2. Diese `https://`-Adresse am Handy öffnen (Tailscale an) und den API-Token **noch einmal** eingeben – für den
-   Browser ist das eine neue Seite (auch „PC spricht“ merkt er sich dort getrennt). Beim ersten Tippen auf das
+2. Diese `https://`-Adresse am Handy öffnen (Tailscale an) und dich **noch einmal** anmelden (Name und Passwort
+   oder API-Token) – für den Browser ist das eine neue Seite (auch „PC spricht“ merkt er sich dort getrennt). Beim ersten Tippen auf das
    Mikrofon fragt der Browser nach der Erlaubnis. Nutzt du den Handy-Launcher, dort in den Einstellungen die
    **JARVIS-Adresse** auf `https://<pc-name>.<tailnet>.ts.net/` ändern ([Abschnitt 8](#8-handy-launcher-wakehtml)) –
    sonst landest du wieder auf der `http://`-Adresse ohne Mikrofon.
@@ -686,10 +759,12 @@ Gut zu wissen:
 
 - Tailscale Serve reicht die Anfragen an `127.0.0.1:8765` weiter – für JARVIS kommen sie also vom PC selbst
   (den Header `X-Forwarded-For`, in den Tailscale die Tailnet-Adresse des Handys schreibt, wertet JARVIS bewusst
-  nicht aus). Der Token bleibt Pflicht. Falsche Tokens zählen pro Absender-IP, über die HTTPS-Adresse also für alle
-  Geräte und den Browser am PC gemeinsam: Nach 5 falschen Tokens bekommt **jede** Anfrage mit Token 60 s lang 429 –
-  auch die mit dem richtigen Token, damit niemand während der Sperre weiterraten kann. Weitere Versuche verlängern
-  die Sperre nicht; Anfragen ganz ohne Token zählen nicht. Danach einfach 60 s warten.
+  nicht aus). Anmeldung bzw. Token bleiben Pflicht. Falsche Tokens und falsche Passwörter zählen pro Absender-IP,
+  über die HTTPS-Adresse also für alle Geräte und den Browser am PC gemeinsam: Nach 5 Fehlversuchen bekommt
+  **jede** Anfrage mit Token 60 s lang 429 – auch die mit dem richtigen Token, damit niemand während der Sperre
+  weiterraten kann (ebenso jede Anmeldung). Weitere Versuche verlängern die Sperre nicht; Anfragen ganz ohne
+  Token zählen nicht. Danach einfach 60 s warten. Ein abgelaufener oder abgemeldeter Sitzungs-Token zählt nicht
+  als Fehlversuch (z. B. das Handy nach einer Passwortänderung).
 - HTTPS-Zertifikate werden öffentlich protokolliert (Certificate Transparency): Der PC-Name und der Name des
   Tailnets sind damit öffentlich sichtbar – einen neutralen Gerätenamen wählen.
 - Die normale Adresse `http://<Tailscale-IP>:8765` und die Firewall-Regeln aus [Abschnitt 5](#5-windows-firewall)
@@ -709,8 +784,15 @@ Gut zu wissen:
       Einträgen, „JARVIS öffnen“ zeigt die Oberfläche.
 - [ ] Am besten einmal mit einem Benutzernamen/Pfad mit Leerzeichen oder Umlaut (z. B.
       `C:\Users\Max Müller`) – oder `Install.cmd -Target "D:\Test Ordner\JARVIS"`.
-- [ ] Token aus Schritt 6 (bzw. aus `secrets.yaml`) in der Oberfläche eingegeben, Statusleiste zeigt
-      „Server“ grün.
+- [ ] Schritt 6: Benutzername und Passwort eingerichtet (das Passwort erscheint beim Tippen nicht); die
+      Zusammenfassung zeigt „Anmeldung: Name …“.
+- [ ] Oberfläche am PC und am Handy: mit Name und Passwort angemeldet (Name klein geschrieben geht auch),
+      Statusleiste zeigt „Server“ grün, System-Knoten zeigt „Angemeldet als …“. Einmal falsches Passwort →
+      „Name oder Passwort falsch.“.
+- [ ] „Mit API-Token anmelden“: Token aus Schritt 6 (bzw. aus `secrets.yaml`) funktioniert weiterhin.
+- [ ] System-Knoten → „Abmelden“ → Anmelde-Dialog; erneut anmelden. Dann `Install.cmd` erneut, in Schritt 6 ein
+      neues Passwort setzen → das Handy zeigt bei der nächsten Aktion „Bitte erneut anmelden.“; mit dem neuen
+      Passwort geht es wieder.
 - [ ] `Install.cmd` erneut (Update): `config.yaml` und `secrets.yaml` unverändert, Server läuft wieder.
 - [ ] `Install.cmd` erneut → „Konfiguration jetzt anpassen?“ = j → Wert ändern → wirkt nach dem
       automatischen Neustart.
@@ -759,7 +841,7 @@ Gut zu wissen:
 - [ ] Mikrofon am PC (`http://localhost:8765`): sprechen → Text erscheint im Chat und wird ausgeführt.
 - [ ] Handy über `http://<Tailscale-IP>:8765`: Mikrofon-Knopf erklärt, dass HTTPS nötig ist.
 - [ ] `tailscale serve --bg 8765` ([Abschnitt 12](#12-spracheingabe-am-handy-tailscale-https)), Handy über die
-      `https://…ts.net`-Adresse: Token eingeben, Mikrofon erlauben, Spracheingabe klappt.
+      `https://…ts.net`-Adresse: anmelden, Mikrofon erlauben, Spracheingabe klappt.
 - [ ] Zum Schluss (optional): „JARVIS deinstallieren“ – Startmenü und Autostart weg,
       `config.yaml`/`secrets.yaml` bleiben; danach `Install.cmd` übernimmt sie wieder.
 - [ ] Optional: `Uninstall.cmd -Target "%LOCALAPPDATA%\JARVIS" -Purge` aus dem entpackten Paket –
@@ -789,10 +871,19 @@ Chat-Beispiele (funktionieren auch ohne LLM):
 
 ## Sicherheit
 
-- Nur LAN und Tailscale (IP-Filter, geprüft wird die echte TCP-Quelle, nie `X-Forwarded-For`), alles unter `/api/`
-  außer `/api/health` nur mit Token (`Authorization: Bearer …`). Nach 5 falschen Tokens ist die IP 60 s gesperrt
-  (429, auch für den richtigen Token – während der Sperre wird nicht verglichen). Anfragen ganz ohne Token
-  zählen nicht als Fehlversuch, damit eine fremde Webseite niemanden aussperren kann.
+- Nur LAN und Tailscale (IP-Filter, geprüft wird die echte TCP-Quelle, nie `X-Forwarded-For` – gilt auch für die
+  Anmeldung), alles unter `/api/` außer `/api/health`, `/api/auth/info` und `/api/login` nur mit Token
+  (`Authorization: Bearer …`, API-Token oder Sitzungs-Token, keine Cookies). Nach 5 falschen Tokens oder
+  Passwörtern ist die IP 60 s gesperrt (429, auch für den richtigen Token – während der Sperre wird nicht
+  verglichen). Anfragen ganz ohne Token zählen nicht als Fehlversuch, damit eine fremde Webseite niemanden
+  aussperren kann.
+- Anmeldung mit Name und Passwort ([Abschnitt 4](#4-erster-start-anmeldung-und-token)): lokal, kein Online-Konto.
+  `secrets.yaml` enthält nur einen scrypt-Hash des Passworts (N=2^17, r=8, p=1, eigenes Salt), `state\sessions.json`
+  nur SHA-256-Werte der Sitzungs-Tokens. Höchstens 20 falsche Anmeldungen in 15 Minuten über alle Geräte, danach
+  ist nur das Anmeldeformular gesperrt (der API-Token geht weiter). Die Anfrage wird höchstens 4 KB gelesen und erst
+  dann geprüft; es rechnet höchstens eine Anmeldung gleichzeitig (eine wartet, weitere bekommen sofort 503).
+  Passwort, Hash und Tokens stehen nie im Log. Passwort ändern beendet alle Sitzungen. Über `http://` im Heimnetz
+  ist das Passwort beim Anmelden so unverschlüsselt wie der Token – Tailscale bzw. `tailscale serve` verschlüsseln.
 - Das Sprachmodell hat nur die Tools aus der Registry: keine Shell, kein Dateizugriff.
   Erfundene Tool-Namen werden abgelehnt.
 - Herunterfahren passiert nur über `POST /api/confirm/<id>` – das ruft ausschließlich der
@@ -811,6 +902,8 @@ Chat-Beispiele (funktionieren auch ohne LLM):
   Whisper-Modell kommt nur nach deiner Zustimmung (Installer) von Hugging Face.
 - Keine Cloud-Dienste, kein Tracking. `config.yaml`, `secrets.yaml` und `state/` stehen in
   `.gitignore`.
+- Die Anmeldung ändert nichts daran, was das Sprachmodell darf: Es hat weiterhin nur die festen Tools aus der
+  Registry (siehe oben) – Name und Passwort schützen nur den Zugang zur Oberfläche.
 
 ## Entwicklung und Tests
 
@@ -838,9 +931,9 @@ abwählen: `pytest -m "not slow"`.
 Die Version kommt aus `pyproject.toml`. Das ZIP enthält einen Ordner `JARVIS-Setup-<version>\` mit
 `Install.cmd`, `Uninstall.cmd`, `README.md`, `config.example.yaml`, `pyproject.toml`, `uv.lock`,
 `requirements.txt`, `requirements-voice.txt`, `app\`, `web\`, `launcher\` und `scripts\` – nie `tests\`, `.venv`, `state\`,
-`config.yaml` oder `secrets.yaml` (liegt so etwas in einem der Ordner – auch Kopien wie
-`config.yaml.orig`, `*.bak`/`*.orig`/`*.old` oder eine Datei mit einem echt aussehenden `api_token`,
-auch als JSON –, bricht der Build ab). `.ps1`/`.cmd` bekommen CRLF-Zeilenenden, alle anderen
+`config.yaml`, `secrets.yaml` oder `sessions.json` (liegt so etwas in einem der Ordner – auch Kopien wie
+`config.yaml.orig`, `*.bak`/`*.orig`/`*.old`, eine Datei mit einem echt aussehenden `api_token`,
+auch als JSON, oder mit einem echten Passwort-Hash `scrypt$…` –, bricht der Build ab). `.ps1`/`.cmd` bekommen CRLF-Zeilenenden, alle anderen
 Textdateien LF; der Build ist reproduzierbar (gleiche Quelle = gleiche SHA-256, steht in
 `<zip>.sha256`, unabhängig von `core.autocrlf`). Nach Änderungen an den Abhängigkeiten
 `requirements.txt` und `requirements-voice.txt` neu erzeugen (ein Test prüft, dass beide zu `uv.lock` passen):
@@ -890,7 +983,13 @@ als ANSI) und unter PowerShell 5.1 laufen – ein Test prüft beides grob.
 | Handy erreicht nichts | Tailscale aktiv? Firewall-Regeln gesetzt ([Abschnitt 5](#5-windows-firewall))? `http://` statt `https://`? |
 | Handy erreicht nichts, **obwohl** die Firewall-Regeln gesetzt sind | Block-Regeln für Python löschen (dritter Befehl in [Abschnitt 5](#5-windows-firewall)); Heimnetz auf „Privat“ stellen (`Get-NetConnectionProfile`) |
 | HTTP 403 | Anfrage kommt nicht aus LAN/Tailscale |
-| HTTP 429 | 5 falsche Tokens – 60 s warten, dann den richtigen Token eingeben (über `tailscale serve` zählen alle HTTPS-Zugriffe gemeinsam) |
+| HTTP 429 / „Zu viele Fehlversuche. Gesperrt für … s.“ | 5 falsche Tokens oder Passwörter von dieser Adresse – 60 s warten, dann richtig anmelden (über `tailscale serve` zählen alle HTTPS-Zugriffe gemeinsam) |
+| Anmelden: „Name oder Passwort falsch.“ (401) | Groß-/Kleinschreibung beim Passwort prüfen (beim Namen egal). Vergessen? Neues Passwort setzen: `Install.cmd` erneut (Schritt 6) oder `.venv\Scripts\python.exe -m app.setup_wizard login --secrets secrets.yaml` im JARVIS-Ordner ([Abschnitt 4](#4-erster-start-anmeldung-und-token)) – oder „Mit API-Token anmelden“ |
+| „Bitte erneut anmelden.“ / „Sitzung abgelaufen. Bitte erneut anmelden.“ (401) | Abgemeldet, Passwort/Name am PC geändert, Anmeldung entfernt, 90 Tage nicht benutzt oder mehr als 20 Geräte angemeldet – einfach neu anmelden |
+| Anmelden: „Kein Login eingerichtet …“ (409) | Am PC ist keine Anmeldung mit Name und Passwort eingerichtet (oder sie wurde entfernt): `Install.cmd` erneut (Schritt 6) oder den Befehl aus der Meldung ausführen; bis dahin mit dem API-Token anmelden |
+| Anmelden: „Zu viele fehlgeschlagene Anmeldungen – Anmelden ist für etwa … min gesperrt“ (429) | Mehr als 20 falsche Anmeldungen in 15 Minuten (von irgendeinem Gerät im Netz) – warten (höchstens 15 Minuten) oder mit dem API-Token anmelden; gehäuft ohne eigenes Zutun: rät da jemand im Heimnetz? |
+| Anmelden: „Gerade läuft schon eine Anmeldung – bitte gleich noch einmal versuchen.“ (503) | Zwei Anmeldungen werden gerade geprüft (scrypt braucht kurz viel Speicher) – einen Moment warten und noch einmal |
+| Installer/Assistent: „secrets.yaml ist kein gültiges YAML …“ bzw. „JARVIS kann nicht starten: … secrets.yaml …“ | `secrets.yaml` wurde von Hand beschädigt: im Editor reparieren (Einträge `api_token:` und ggf. `login:`) oder löschen – dann gibt es einen neuen Token, und die Anmeldung muss neu eingerichtet werden (`Install.cmd` erneut) |
 | „… ist nur auf dem Windows-PC verfügbar.“ | PC-Steuerung, Bildschirm und Sprachausgabe gibt es nur unter Windows (auf einem Entwicklungsrechner normal) |
 | „PC-Steuerung ist ausgeschaltet (desktop.enabled …)“ / „Webseiten öffnen ist ausgeschaltet …“ | `desktop.enabled` bzw. `desktop.allow_open_url` auf `true` (Assistent Schritt 7) |
 | „Unbekanntes Programm '…'. Verfügbar: …“ / „Programm für '…' nicht gefunden: erstes Element von command prüfen.“ | Programm in `desktop.apps` eintragen bzw. Pfad in `command` korrigieren ([Abschnitt 9](#9-pc-steuerung-feste-aktionen)) |

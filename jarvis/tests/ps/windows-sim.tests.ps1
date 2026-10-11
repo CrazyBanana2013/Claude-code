@@ -105,6 +105,8 @@ Invoke-Test 'Installation (Windows simuliert): Startmenue, Autostart, Manifest' 
     Assert-True ($r.Output.Contains("Get-NetFirewallApplicationFilter | Where-Object { `$_.Program -like '" + [System.Management.Automation.WildcardPattern]::Escape($pyHome.TrimEnd('/', '\')) + "\python*.exe' }")) ('Aufraeum-Befehl mit venv-Python: ' + $r.Output)
     Assert-True ($r.Output -match 'Abbrechen') 'Hinweis auf den Firewall-Dialog'
     Assert-True ($r.Output -match 'API-Token:\s+neu erzeugt') 'Token als neu gemeldet'
+    Assert-True ($r.Output -match 'Anmeldung:\s+aus \(nur API-Token\)') ('Zusammenfassung Anmeldung: ' + $r.Output)
+    Assert-True ($r.Output.Contains('.venv\Scripts\python.exe -m app.setup_wizard login --secrets secrets.yaml')) 'Befehl fuer die Anmeldung'
     Assert-True ($r.Output -match 'Admin-PowerShell: Start > "PowerShell"') 'Weg zur Admin-PowerShell'
 }
 
@@ -131,6 +133,7 @@ Invoke-Test 'Update interaktiv: Autostart abgelehnt -> Eintrag entfernt' {
     Assert-Equal 0 $r.ExitCode 'Exitcode'
     Assert-True ($r.Output -match 'automatisch \(ohne Fenster\) starten\? \(J/n\)') 'Frage mit Standard Ja'
     Assert-True ($r.Output -match 'Zwischenablage kopieren\? \(j/N\)') 'Zwischenablage nur angeboten'
+    Assert-True ($r.Output -match 'Anmeldung nicht geaendert') 'Anmelde-Assistent: Dateiende, die Antworten gehoeren PowerShell'
     Assert-False ([System.IO.File]::Exists($autoLink)) 'Autostart entfernt'
     Assert-True ($null -eq (Read-JarvisManifest $t).autostart) 'autostart im Manifest = null'
     # Hinweis mit absolutem Pfad (laeuft aus jedem Arbeitsordner) statt "scripts\install_autostart.ps1".

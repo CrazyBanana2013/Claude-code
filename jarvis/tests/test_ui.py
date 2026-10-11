@@ -46,7 +46,8 @@ async def test_ui_api_paths_exist(factory):
     """Jeder feste /api/...-Pfad, den die Oberfläche aufruft, ist eine Route des Servers (kein 404/405 vom Router)."""
     used = set(re.findall(r'api\("(/api/[a-z_/]+)"', INDEX)) | set(re.findall(r'fetch\("(/api/[a-z_/]+)"', INDEX))
     assert {"/api/voice/status", "/api/voice/stop", "/api/voice/stt", "/api/chat", "/api/confirm/"} <= used
-    get_paths = {"/api/health", "/api/status", "/api/voice/status"}  # in der Oberfläche per GET
+    assert {"/api/auth/info", "/api/login", "/api/logout"} <= used  # Anmeldung mit Name + Passwort
+    get_paths = {"/api/health", "/api/status", "/api/voice/status", "/api/auth/info"}  # in der Oberfläche per GET
     app, token = factory()
     missing = []
     async with client_for(app, token=token) as c:
@@ -56,6 +57,21 @@ async def test_ui_api_paths_exist(factory):
             if r.status_code == 405 or (r.status_code == 404 and r.json() == {"detail": "Not Found"}):
                 missing.append(f"{path} → {r.status_code}")
     assert not missing, missing
+
+
+def test_ui_login_form_is_password_manager_friendly():
+    """Anmeldeformular: eigene <form> mit autocomplete-Angaben, Token-Feld getrennt, keine Cookies."""
+    form = re.search(r'<form id="login-form"[^>]*>(.*?)</form>', INDEX, re.S)
+    assert form, "Anmeldeformular fehlt"
+    assert 'method="post"' in form.group(0).split(">", 1)[0]  # ohne Skript nie ein Passwort in der URL (GET)
+    body = form.group(1)
+    assert re.search(r'<input type="text" id="login-user" name="username" autocomplete="username"', body)
+    assert re.search(
+        r'<input type="password" id="login-pass" name="password" autocomplete="current-password"', body
+    )
+    assert 'id="token-input"' not in body  # API-Token in einem eigenen Formular
+    assert "document.cookie" not in INDEX
+    assert 'credentials: "include"' not in INDEX
 
 
 def test_ui_never_captures_screen_or_sends_images():
