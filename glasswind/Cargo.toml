@@ -1,0 +1,16 @@
+[package]
+name = "glasswind"
+version = "0.1.0"
+edition = "2024"
+description = "Lüftersteuerung mit Liquid-Glass-Oberfläche (Linux hwmon + Demo-Modus)"
+license = "MIT"
+
+[dependencies]
+ctrlc = { version = "3.5.4", features = ["termination"] }
+eframe = { version = "0.38", default-features = false, features = ["glow", "default_fonts", "x11", "wayland", "accesskit", "clipboard", "links"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
