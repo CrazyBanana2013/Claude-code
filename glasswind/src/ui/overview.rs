@@ -10,6 +10,13 @@ use crate::engine::Shared;
 use eframe::egui::{self, Align2, Rect, Sense, Ui, pos2, vec2};
 
 pub fn page(ui: &mut Ui, pal: &Palette, s: &mut Shared, view: &mut View) {
+    if s.hw_status.is_some() {
+        super::setup::lhm_card(ui, pal, s);
+        if s.snapshot.temps.is_empty() {
+            return;
+        }
+        ui.add_space(18.0);
+    }
     hero_row(ui, pal, s, view);
     ui.add_space(18.0);
     widgets::section_title(ui, pal, "Schnellsteuerung");
@@ -21,17 +28,18 @@ pub fn page(ui: &mut Ui, pal: &Palette, s: &mut Shared, view: &mut View) {
 
 /// Die zwei wichtigsten Temperaturen plus eine Lüfterliste.
 fn hero_row(ui: &mut Ui, pal: &Palette, s: &Shared, view: &View) {
+    // Schlüssel in Rangfolge: „Tctl“ schlägt den CPU-Fühler des Mainboards.
     let pick = |keys: &[&str]| {
-        s.snapshot
-            .temps
-            .iter()
-            .find(|t| {
-                let h = format!("{} {}", t.id, t.label).to_lowercase();
-                keys.iter().any(|k| h.contains(k))
-            })
-            .cloned()
+        keys.iter().find_map(|k| {
+            s.snapshot
+                .temps
+                .iter()
+                .find(|t| format!("{} {}", t.id, t.label).to_lowercase().contains(k))
+                .cloned()
+        })
     };
-    let cpu = pick(&["package", "tctl", "cpu"]).or_else(|| s.snapshot.temps.first().cloned());
+    let cpu =
+        pick(&["package", "tctl", "tdie", "cpu"]).or_else(|| s.snapshot.temps.first().cloned());
     let gpu = pick(&["gpu", "edge", "junction"]).or_else(|| s.snapshot.temps.get(1).cloned());
     let heroes: Vec<_> = [cpu, gpu].into_iter().flatten().collect();
 
@@ -236,10 +244,13 @@ fn quick_controls(ui: &mut Ui, pal: &Palette, s: &mut Shared, view: &View) {
                 ui.allocate_ui(vec2(88.0, 34.0), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
-                        ui.label(
-                            egui::RichText::new(name)
-                                .font(font(12.5, W::Semibold))
-                                .color(pal.text),
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(name)
+                                    .font(font(12.5, W::Semibold))
+                                    .color(pal.text),
+                            )
+                            .truncate(),
                         );
                         ui.label(
                             egui::RichText::new(mode)

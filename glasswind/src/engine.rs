@@ -30,6 +30,10 @@ pub struct Shared {
     pub curve_values: HashMap<u32, f32>,
     pub history: HashMap<String, VecDeque<f32>>,
     pub backend: String,
+    /// Adresse der Datenquelle (LibreHardwareMonitor).
+    pub address: Option<String>,
+    /// Verbindungsproblem der Datenquelle.
+    pub hw_status: Option<String>,
     pub demo: bool,
     pub config_path: PathBuf,
     pub dirty: bool,
@@ -120,6 +124,8 @@ impl Engine {
             curve_values: HashMap::new(),
             history: HashMap::new(),
             backend: hw.name(),
+            address: hw.address(),
+            hw_status: hw.status(),
             demo,
             config_path,
             dirty: true,
@@ -176,7 +182,19 @@ fn run(
         let dt = last.elapsed().as_secs_f32();
         last = Instant::now();
         let snapshot = hw.read(dt);
-        let cfg = lock(shared).config.clone();
+        let mut cfg = lock(shared).config.clone();
+        // Neue Hardware (z. B. LibreHardwareMonitor später gestartet) übernehmen.
+        let unknown = snapshot
+            .controls
+            .iter()
+            .any(|c| cfg.control(&c.id).is_none());
+        if unknown || (cfg.curves.is_empty() && !snapshot.temps.is_empty()) {
+            let mut s = lock(shared);
+            let demo = s.demo;
+            s.config.reconcile(&snapshot, demo);
+            s.dirty = true;
+            cfg = s.config.clone();
+        }
         let temps: HashMap<String, f32> = snapshot
             .temps
             .iter()
@@ -256,6 +274,7 @@ fn run(
                 push_history(&mut s.history, &format!("ctl:{id}"), o.percent);
             }
             s.snapshot = snapshot;
+            s.hw_status = hw.status();
             s.outputs = outputs;
             s.curve_values = curve_values;
             if s.dirty && last_save.elapsed() > Duration::from_secs(2) {

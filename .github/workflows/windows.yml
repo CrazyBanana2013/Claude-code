@@ -1,0 +1,31 @@
+name: Windows-Build
+
+on:
+  push:
+    paths:
+      - "glasswind/**"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: glasswind
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust aktualisieren
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Tests
+        run: cargo test
+      - name: Release bauen
+        run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: glasswind-windows
+          path: glasswind/target/release/glasswind.exe
+          if-no-files-found: error

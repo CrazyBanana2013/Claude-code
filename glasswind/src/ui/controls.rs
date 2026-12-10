@@ -11,6 +11,17 @@ use eframe::egui::{self, Id, Sense, Ui, vec2};
 
 pub fn page(ui: &mut Ui, pal: &Palette, s: &mut Shared, view: &View) {
     if s.snapshot.controls.is_empty() {
+        if s.hw_status.is_some() {
+            super::setup::lhm_card(ui, pal, s);
+            return;
+        }
+        let hint = if cfg!(windows) {
+            "LibreHardwareMonitor meldet keine steuerbaren Ausgänge. Prüfe, ob es als Administrator läuft \
+             und ob unter „Motherboard“ bzw. bei der Grafikkarte Einträge vom Typ „Controls“ erscheinen."
+        } else {
+            "Der Treiber deines Mainboards stellt keine PWM-Ausgänge bereit. Prüfe, ob das passende \
+             hwmon-Modul geladen ist (z. B. nct6775 oder it87), oder starte mit --demo."
+        };
         widgets::card(
             ui,
             pal,
@@ -22,12 +33,7 @@ pub fn page(ui: &mut Ui, pal: &Palette, s: &mut Shared, view: &View) {
                     egui::RichText::new("Keine steuerbaren Lüfter gefunden")
                         .font(font(18.0, W::Semibold)),
                 );
-                widgets::caption(
-                    ui,
-                    pal,
-                    "Der Treiber deines Mainboards stellt keine PWM-Ausgänge bereit. Prüfe, ob das passende \
-                 hwmon-Modul geladen ist (z. B. nct6775 oder it87), oder starte mit --demo.",
-                );
+                widgets::caption(ui, pal, hint);
             },
         );
         return;

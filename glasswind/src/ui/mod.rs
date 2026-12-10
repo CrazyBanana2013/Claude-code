@@ -5,6 +5,7 @@ mod curves;
 mod glass;
 mod overview;
 mod settings;
+mod setup;
 mod theme;
 mod widgets;
 
@@ -214,7 +215,9 @@ fn header(ui: &mut egui::Ui, pal: &Palette, s: &Shared, tab: Tab) {
 
 fn status_pill(ui: &mut egui::Ui, pal: &Palette, s: &Shared) {
     let has_error = s.outputs.values().any(|o| o.error.is_some()) || s.save_error.is_some();
-    let (dot, text) = if s.config.settings.boost {
+    let (dot, text) = if s.hw_status.is_some() {
+        (pal.red, format!("Nicht verbunden · {}", s.backend))
+    } else if s.config.settings.boost {
         (pal.orange, format!("Boost aktiv · {}", s.backend))
     } else if s.config.settings.paused {
         (pal.indigo, format!("Pausiert · {}", s.backend))

@@ -207,7 +207,10 @@ fn pick_curve_for(label: &str, curves: &[Curve]) -> Option<CurveId> {
     let l = label.to_lowercase();
     let want = if l.contains("gpu") || l.contains("grafik") {
         "gpu"
-    } else if l.contains("gehäuse") || l.contains("case") || l.contains("sys") {
+    } else if ["gehäuse", "case", "sys", "chassis", "front", "rear", "heck"]
+        .iter()
+        .any(|k| l.contains(k))
+    {
         "gehäuse"
     } else {
         "cpu"

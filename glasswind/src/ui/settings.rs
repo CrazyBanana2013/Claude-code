@@ -155,6 +155,9 @@ pub fn settings_page(ui: &mut Ui, pal: &Palette, s: &mut Shared) {
     let demo = s.demo;
     let path = s.config_path.display().to_string();
     let save_error = s.save_error.clone();
+    let address = s.address.clone();
+    let hw_status = s.hw_status.clone();
+    let is_lhm = address.is_some();
     let (n_temps, n_fans, n_ctl) = (
         s.snapshot.temps.len(),
         s.snapshot.fans.len(),
@@ -231,6 +234,20 @@ pub fn settings_page(ui: &mut Ui, pal: &Palette, s: &mut Shared) {
                     .color(pal.text),
             );
         });
+        if let Some(addr) = &address {
+            separator(ui, pal);
+            let (dot, state) = match &hw_status {
+                Some(e) => (pal.red, e.clone()),
+                None => (pal.green, "Verbunden".to_string()),
+            };
+            row(ui, pal, "Verbindung", Some(addr), |ui| {
+                ui.label(
+                    egui::RichText::new(state)
+                        .font(font(14.0, W::Semibold))
+                        .color(dot),
+                );
+            });
+        }
         separator(ui, pal);
         row(ui, pal, "Gefunden", None, |ui| {
             let text = format!("{n_temps} Temperaturen · {n_fans} Drehzahlen · {n_ctl} Ausgänge");
@@ -251,7 +268,14 @@ pub fn settings_page(ui: &mut Ui, pal: &Palette, s: &mut Shared) {
         let notes: &[&str] = if demo {
             &[
                 "Demo-Modus: Sensoren und Lüfter werden simuliert. Die Temperaturen reagieren auf deine Einstellungen.",
-                "Unter Linux mit hwmon-Treiber startet Glasswind automatisch mit echter Hardware.",
+                "Unter Windows nutzt Glasswind LibreHardwareMonitor, unter Linux die hwmon-Treiber.",
+            ]
+        } else if is_lhm {
+            &[
+                "LibreHardwareMonitor muss als Administrator laufen und den Remote Web Server aktiviert haben.",
+                "Nicht gleichzeitig mit FanControl, Herstellertools (Armoury Crate, iCUE …) oder anderen Lüfterprogrammen betreiben.",
+                "Deaktivierte Ausgänge und alle Lüfter beim Beenden gibt Glasswind an das BIOS bzw. den Treiber zurück.",
+                "Grafikkarten-Lüfter von NVIDIA und AMD lassen sich über LibreHardwareMonitor ebenfalls steuern.",
             ]
         } else {
             &[

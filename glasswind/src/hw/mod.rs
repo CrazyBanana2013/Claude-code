@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "linux")]
 pub mod hwmon;
+pub mod lhm;
 pub mod sim;
 
 #[derive(Clone, Debug)]
@@ -53,6 +54,14 @@ pub trait Hardware: Send {
     /// Anzeigename der Quelle, z. B. „Linux hwmon“.
     fn name(&self) -> String;
     fn is_demo(&self) -> bool;
+    /// Verbindungsproblem, das die Oberfläche anzeigen soll.
+    fn status(&self) -> Option<String> {
+        None
+    }
+    /// Adresse der Datenquelle (nur bei LibreHardwareMonitor).
+    fn address(&self) -> Option<String> {
+        None
+    }
     /// Liest alle Sensoren. `dt` ist die Zeit seit dem letzten Aufruf in Sekunden.
     fn read(&mut self, dt: f32) -> Snapshot;
     /// Übernimmt die Steuerung und setzt die Leistung in %.
@@ -62,12 +71,31 @@ pub trait Hardware: Send {
     fn release_all(&mut self);
 }
 
-/// Wählt echte Hardware, wenn vorhanden – sonst den Demo-Modus.
-pub fn detect(force_demo: bool) -> Box<dyn Hardware> {
-    #[cfg(target_os = "linux")]
-    if !force_demo && let Some(h) = hwmon::Hwmon::detect() {
-        return Box::new(h);
+/// Welche Datenquelle beim Start genutzt wird.
+pub enum Source {
+    Auto,
+    Demo,
+    /// LibreHardwareMonitor unter dieser Adresse.
+    Lhm(String),
+}
+
+/// Wählt die Datenquelle:
+/// - Windows: LibreHardwareMonitor (wartet, bis es erreichbar ist),
+/// - Linux: hwmon, ohne Sensoren der Demo-Modus,
+/// - sonst: Demo-Modus.
+pub fn detect(source: Source) -> Result<Box<dyn Hardware>, String> {
+    match source {
+        Source::Demo => Ok(Box::new(sim::Sim::new())),
+        Source::Lhm(url) => Ok(Box::new(lhm::Lhm::new(&url)?)),
+        Source::Auto => {
+            if cfg!(windows) {
+                return Ok(Box::new(lhm::Lhm::new(lhm::DEFAULT_URL)?));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(h) = hwmon::Hwmon::detect() {
+                return Ok(Box::new(h));
+            }
+            Ok(Box::new(sim::Sim::new()))
+        }
     }
-    let _ = force_demo;
-    Box::new(sim::Sim::new())
 }
